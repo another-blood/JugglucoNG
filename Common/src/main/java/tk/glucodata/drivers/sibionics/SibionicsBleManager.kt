@@ -270,6 +270,7 @@ class SibionicsBleManager(
     @Volatile private var calibrationRevision: Long = 0L
     @Volatile private var rebuildAfterNextSourceSample: Boolean = false
     @Volatile private var forceInitialLocalRebuild: Boolean = false
+    @Volatile private var historyRebuildScopeRejected: Boolean = false
     @Volatile private var startupRecoveryIndex: Int = 0
     @Volatile private var startupRecoveryRunning: Boolean = false
     private var startupRecoveryGeneration: Long = 0L
@@ -464,7 +465,8 @@ class SibionicsBleManager(
                 "serial=$SerialNumber",
         )
         sessionKey = SibionicsProtocol.deriveSessionKey(variant)
-        rebuildAfterNextSourceSample = algorithmSelection != SibionicsAlgorithmSelection.STOCK
+        rebuildAfterNextSourceSample = algorithmSelection != SibionicsAlgorithmSelection.STOCK ||
+            SibionicsRegistry.probeRebuildPending(context, SerialNumber)
         constatstatusstr = disconnectedStatus()
     }
 
@@ -560,6 +562,7 @@ class SibionicsBleManager(
                 val sources = SibionicsStartupRecovery.sourcesForCheckpoint(
                     sampleJournal?.snapshot().orEmpty(), nextIndex, variantSnapshot,
                 ) ?: return@runCatching null
+                if (!currentRebuildScope().accepts(sources, variantSnapshot)) return@runCatching null
                 buildAlgorithmRebuild(sources, selection, variantSnapshot, code, sensitivitySnapshot)
             }.onFailure {
                 Log.stack(SibionicsConstants.TAG, "startup journal recovery", it)
@@ -1402,6 +1405,7 @@ class SibionicsBleManager(
             SibionicsSessionPolicy.SessionSample(entry.index, eventMs, entry.isLive)
         }
         if (!checkSessionRestart(sessionSamples)) return
+        verifyPendingProbeQr(sessionSamples)
         // Counted after the session check, so a restart's reset of the counters
         // does not wipe the page that proved it.
         updateChineseHistoryProgress(ordered.map { (entry, _) -> entry })
@@ -1453,6 +1457,7 @@ class SibionicsBleManager(
             SibionicsSessionPolicy.SessionSample(entry.index, entry.eventTimeMs, isV120Current(entry, now))
         }
         if (!checkSessionRestart(sessionSamples)) return
+        verifyPendingProbeQr(sessionSamples)
         // Counted after the session check, so a restart's reset of the counters
         // does not wipe the page that proved it.
         updateV120HistoryProgress(ordered)
@@ -1542,6 +1547,24 @@ class SibionicsBleManager(
         scheduleReconnect("new sensor session; downloading it from idx=0", BACKLOG_RECONNECT_DELAY_MS)
         return false
     }
+
+    private fun verifyPendingProbeQr(samples: List<SibionicsSessionPolicy.SessionSample>) {
+        val context = Applic.app ?: return
+        if (SibionicsRegistry.pendingProbeQr(context, SerialNumber) == null) return
+        val live = samples.filter { it.live }.maxByOrNull { it.eventMs } ?: return
+        val implied = SibionicsSessionPolicy.impliedStartMs(live.index, live.eventMs)
+        if (startTimeMs > 0L && abs(implied - startTimeMs) > SibionicsSessionPolicy.LAST_SEEN_SLACK_MS) return
+        val start = startTimeMs.takeIf { it > 0L } ?: implied
+        if (SibionicsRegistry.activatePendingProbeQr(context, SerialNumber, start, live.eventMs,
+                setOfNotNull(SerialNumber, record?.sensorId, record?.legacyNativeName))) {
+            refreshProbeCalibration(context, bindToCurrentWear = true)
+        }
+    }
+
+    private fun currentRebuildScope(): SibionicsRebuildScope = SibionicsRebuildScope(
+        startTimeMs,
+        Applic.app?.let { tk.glucodata.WearCalibrationBoundary.window(it, SerialNumber, startTimeMs) },
+    )
 
     private fun markUnrequestedPage(index: Int) {
         if (!unrequestedPageSeenThisConnection) unrequestedPageFirstIndex = index
@@ -1829,7 +1852,11 @@ class SibionicsBleManager(
         val savedFingerprint = Applic.app?.let {
             SibionicsRegistry.loadLocalRebuildFingerprint(it, SerialNumber)
         }.orEmpty()
-        if (savedFingerprint == currentFingerprint && !forceInitialLocalRebuild) return
+        val probeRevisionPending = Applic.app?.let {
+            SibionicsRegistry.probeRebuildPending(it, SerialNumber)
+        } ?: false
+        if (!SibionicsStartupRecovery.needsLocalRebuild(savedFingerprint, currentFingerprint,
+                forceInitialLocalRebuild, probeRevisionPending)) return
         forceInitialLocalRebuild = false
         scheduleAlgorithmRebuild("initialize persisted algorithm selection")
     }
@@ -1932,9 +1959,19 @@ class SibionicsBleManager(
         val variantSnapshot = variant
         val shortCodeSnapshot = shortCode
         val sensitivitySnapshot = sensitivity
+        val probeCodeSnapshot = probeCode
         val rebuildFingerprint = algorithmRebuildFingerprint(selection)
         if (generation != rebuildGeneration) return
-        val sourceSamples = journal.snapshot().filter { it.variantId == variantSnapshot.ordinal }
+        val scope = currentRebuildScope()
+        val sourceSamples = journal.snapshot()
+        if (Applic.app?.let { SibionicsRegistry.pendingProbeQr(it, SerialNumber) != null ||
+                SibionicsRegistry.loadProbeCode(it, SerialNumber) != probeCodeSnapshot } == true) return
+        if (sourceSamples.isNotEmpty() && !scope.accepts(sourceSamples, variantSnapshot)) {
+            historyRebuildScopeRejected = true
+            UiRefreshBus.requestStatusRefresh()
+            Log.w(SibionicsConstants.TAG, "history rebuild withheld: current wear/QR scope not confirmed")
+            return
+        }
         if (!SibionicsAlgorithmRebuilder.isContiguousFromSensorStart(sourceSamples)) {
             requestSourceJournalBackfill(generation, sourceSamples)
             return
@@ -1955,6 +1992,7 @@ class SibionicsBleManager(
             variantSnapshot != variant || shortCodeSnapshot != shortCode || sensitivitySnapshot != sensitivity
         ) return
 
+        if (scope != currentRebuildScope() || !scope.accepts(result.sourceSamples, variantSnapshot)) return
         val timestamps = LongArray(result.readings.size) { result.readings[it].sampleMs }
         val values = FloatArray(result.readings.size) { result.readings[it].glucoseMgdl }
         val raws = FloatArray(result.readings.size) { result.readings[it].rawMgdl }
@@ -1964,14 +2002,15 @@ class SibionicsBleManager(
         }
 
         val committed = synchronized(algorithmLock) {
-            val currentSources = journal.snapshot().filter { it.variantId == variantSnapshot.ordinal }
-            if (generation != rebuildGeneration || selection != algorithmSelection ||
+            val currentSources = journal.snapshot()
+            if (scope != currentRebuildScope() || generation != rebuildGeneration || selection != algorithmSelection ||
                 variantSnapshot != variant || shortCodeSnapshot != shortCode || sensitivitySnapshot != sensitivity ||
                 currentSources != result.sourceSamples
             ) {
                 false
             } else {
                 algorithm = result.context
+                historyRebuildScopeRejected = false
                 val last = result.readings.last()
                 val previous = result.readings.getOrNull(result.readings.lastIndex - 1)
                 lastIndex = last.index + 1
@@ -2006,6 +2045,8 @@ class SibionicsBleManager(
 
         Applic.app?.let { context ->
             synchronized(algorithmLock) {
+                if (generation != rebuildGeneration || scope != currentRebuildScope() ||
+                    probeCodeSnapshot != probeCode || sensitivitySnapshot != sensitivity) return
                 SibionicsRegistry.saveAlgorithmCheckpoint(context, SerialNumber, lastIndex, algorithm.snapshot())
                 SibionicsRegistry.saveStartTimeMs(context, SerialNumber, startTimeMs)
                 SibionicsRegistry.saveLastReading(
@@ -2022,7 +2063,16 @@ class SibionicsBleManager(
                 )
             }
         }
-        mirrorReadingsIntoNative(result.readings)
+        if (mirrorReadingsIntoNative(result.readings, scope, generation)) {
+            if (generation != rebuildGeneration || scope != currentRebuildScope()) return
+            val completed = Applic.app?.let {
+                SibionicsRegistry.completeProbeRebuild(it, SerialNumber, scope.startMs, probeCodeSnapshot)
+            } ?: false
+            if (!completed) rebuildAfterNextSourceSample = true
+        } else {
+            // A killed/failed native mirror must not turn a QR revision into a completed rebuild.
+            rebuildAfterNextSourceSample = true
+        }
         // A rebuild replaces the values these intervals described, so the old
         // rows go before the new ones land; a stale band outliving its value
         // would be worse than no band at all.
@@ -2207,6 +2257,7 @@ class SibionicsBleManager(
         }
         Log.i(SibionicsConstants.TAG, "sensor index restarted; clearing exact algorithm state")
         rebuildGeneration++
+        historyRebuildScopeRejected = false
         synchronized(algorithmLock) { algorithm.reset() }
         lastIndex = 0
         lastIndexDirty = true
@@ -2314,10 +2365,14 @@ class SibionicsBleManager(
     private fun mirrorReadingIntoNative(reading: EmittedReading): Boolean =
         mirrorReadingsIntoNative(listOf(reading))
 
-    private fun mirrorReadingsIntoNative(readings: List<EmittedReading>): Boolean =
-        synchronized(mirrorLock) { mirrorReadingsIntoNativeLocked(readings) }
+    private fun mirrorReadingsIntoNative(readings: List<EmittedReading>,
+        expectedScope: SibionicsRebuildScope? = null, expectedGeneration: Long? = null): Boolean =
+        synchronized(mirrorLock) {
+            if (expectedGeneration != null && (expectedGeneration != rebuildGeneration || expectedScope != currentRebuildScope())) false
+            else mirrorReadingsIntoNativeLocked(readings, expectedScope?.startMs ?: startTimeMs)
+        }
 
-    private fun mirrorReadingsIntoNativeLocked(readings: List<EmittedReading>): Boolean {
+    private fun mirrorReadingsIntoNativeLocked(readings: List<EmittedReading>, sessionStartMs: Long): Boolean {
         val name = SerialNumber ?: return false
         val validReadings = readings.filter {
             val sampleSec = it.sampleMs / 1000L
@@ -2327,7 +2382,7 @@ class SibionicsBleManager(
         return runCatching {
             val firstSampleSec = validReadings.first().sampleMs / 1000L
             val startSec = when {
-                startTimeMs > 0L -> startTimeMs / 1000L
+                sessionStartMs > 0L -> sessionStartMs / 1000L
                 firstSampleSec > 3600L -> firstSampleSec - 3600L
                 else -> 1L
             }.coerceAtLeast(1L)
@@ -2703,6 +2758,10 @@ class SibionicsBleManager(
     internal fun refreshProbeCalibration(context: Context, bindToCurrentWear: Boolean = false) {
         // Setup can rescan an already active sensor; updateDevices retains its callback.
         handler.post {
+            if (bindToCurrentWear && SibionicsRegistry.pendingProbeQr(context, SerialNumber) != null) {
+                UiRefreshBus.requestStatusRefresh()
+                return@post
+            }
             val scannedProbe = SibionicsRegistry.loadProbeCode(context, SerialNumber)
             val decoded = if (variant == SibionicsConstants.Variant.SIBIONICS2) {
                 SibionicsProbeCalibration.sensitivity(scannedProbe)
@@ -2770,9 +2829,11 @@ class SibionicsBleManager(
                 recovering = algorithmRehydrating || startupRecoveryRunning || startupRecoveryIndex > 1,
                 missingSourceIndex = journalBackfillFromIndex,
                 historyTransferActive = historyTransferActive,
-                rebuildPending = forceInitialLocalRebuild || rebuildAfterNextSourceSample ||
+                rebuildPending = SibionicsRegistry.probeRebuildPending(ctx, SerialNumber) ||
+                    forceInitialLocalRebuild || rebuildAfterNextSourceSample ||
                     (lastIndex > 1 && !matches),
                 historyConfigurationMatches = matches,
+                historyScopeConfirmed = !historyRebuildScopeRejected,
             )
         }
         return SibionicsProbeStatusText.format(

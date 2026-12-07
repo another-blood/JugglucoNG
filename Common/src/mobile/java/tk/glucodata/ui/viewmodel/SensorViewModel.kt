@@ -1090,10 +1090,13 @@ class SensorViewModel : ViewModel() {
         (findGatt(serial) as? tk.glucodata.drivers.sibionics.SibionicsBleManager)?.getProbeCalibrationStatus(showProbeCode)
             ?: tk.glucodata.drivers.sibionics.SibionicsRegistry.savedProbeStatus(Applic.app, serial, showProbeCode)
 
-    suspend fun updateSibionicsProbeQr(serial: String, raw: String): Boolean =
+    fun sibionicsProbeWearStart(serial: String): Long =
+        tk.glucodata.drivers.sibionics.SibionicsRegistry.currentProbeStartMs(Applic.app, serial)
+
+    suspend fun updateSibionicsProbeQr(serial: String, raw: String, expectedStartMs: Long? = null): Boolean =
         kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
             runCatching {
-                tk.glucodata.drivers.sibionics.SibionicsRegistry.updateCurrentProbeQr(Applic.app, serial, raw)
+                tk.glucodata.drivers.sibionics.SibionicsRegistry.updateCurrentProbeQr(Applic.app, serial, raw, expectedStartMs)
             }.onFailure { tk.glucodata.Log.stack("SensorVM", "current Sibionics probe update failed", it) }
                 .getOrDefault(false)
         }

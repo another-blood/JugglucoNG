@@ -82,3 +82,79 @@ startup recovery path rebuilds exact continuation from the local journal, or
 requests contiguous replay from index 1 if inputs are missing. It cannot continue
 at a mid-life index with freshly reset algorithm state. No printed-serial prompt
 or hardcoded probe-to-value lookup is involved.
+
+## Gallery and wear isolation review — 2026-12-07
+
+### Gallery recognition
+
+The camera uses ML Kit, while gallery images use ZXing 3.5.4. ZXing's Data
+Matrix detector starts its rectangle search around the image centre. A generated
+packaging photo with a valid Data Matrix in a corner and adjacent label text
+failed the old gallery decoder; the same regression test passes after this fix.
+The original user's failing photograph was not available for this review.
+
+The gallery decoder now tries bounded, overlapping regions across the image,
+with quiet borders, rotations and the existing resolution/memory limits. It
+retains full-frame QR and one-dimensional barcode recognition. Probe entry also
+supplies a pure probe-code validator, so an unrelated barcode in the same photo
+does not hide a valid probe label. The original payload and GS1 separators are
+preserved; image recognition never substitutes a sensitivity value. Tests cover
+corner placement, rotated and slightly tilted JPEG packaging photos, multiple
+codes, and the previous centred/large/corrupt/revoked-URI cases.
+
+### Which history changes
+
+The existing rebuild reads the active `SibionicsSampleJournal`, not every Room
+row belonging to a reusable transmitter. `archiveBeforeRestart()` preserves the
+previous wear's journal in a separate file. Rebuilt readings replace only that
+sensor's supplied timestamp buckets through
+`HistoryRepository.storeReadingsReplacingSensorBuckets`; archived journals are
+not replayed by the current-probe action.
+
+Consequently, changing the effective coefficient rebuilds available, contiguous
+raw history for the current confirmed wear as well as its continuation. It is
+not limited to future readings, and it does not intentionally revise every old
+probe using the same transmitter. Missing or ambiguous inputs retain existing
+glucose values. An explicit manual sensitivity override continues to take
+precedence; recording a factory code does not silently remove that override.
+
+There was nevertheless a timing risk: a newly entered probe code could update
+the calculator and replay the still-active old journal before BLE had detected
+a physical probe change. The detail-page confirmation deliberately bypassed
+the setup flow's probe-identity restart. This is evidence of an unsafe path,
+not evidence that the user's archived glucose has already been corrupted.
+
+### Updated adoption and recovery
+
+* A different current-probe code is saved as pending intent, without changing
+  the running coefficients or checkpoint. A fresh live sample after entry must
+  pass the existing manufacturer session policy first. Its index/time origin
+  must agree with the current wear before the code is activated. A code entered
+  before an as-yet-undetected restart survives the old wear's archive and may
+  bind to that newly observed wear. A code predating a later wear's start cannot
+  silently apply to that later wear. A stale confirmation dialog is rejected.
+* Live BLE evidence verifies the wear's time/index boundary, not the physical
+  packaging's identity. The user must still confirm that the scanned packaging
+  belongs to the worn probe. Re-entering the already active code is idempotent.
+* Rebuilds and checkpoint recovery validate every journal sample's variant,
+  index-derived origin, timestamp order and wear boundary. Mixed old/new or
+  unknown-wear inputs withhold replacement and surface that status. Empty or
+  incomplete journals retain the existing contiguous backfill path.
+* A persisted rebuild marker survives process death, including with the stock
+  algorithm. Completion requires Room replacement and native mirroring for the
+  same wear/code. Generation/scope checks prevent an older job from marking a
+  later QR revision complete. Pending QR intent likewise survives app restart.
+* The status page distinguishes pending code, saved active code, actual runtime
+  sensitivity, recovery and completed local rebuild. It does not claim adoption
+  merely because decoding or saving succeeded.
+
+The Room integration regression uses two wears of the same transmitter plus
+another transmitter. After replay with a changed sensitivity, current-wear
+values change; old-wear rows, the archived source file and the other
+transmitter's rows remain unchanged. Persistence tests cover a scan before BLE
+restart detection, stale dialogs, future-wear rejection, crash/restart intent,
+invalid codes and manual overrides. These are automated/offline validations;
+gallery picker behaviour and BLE continuation on the user's phone still need
+device validation. No unbind, physical reset/end-wear command, UTC shift or
+glucose-history migration is introduced. Editing an ended wear's QR is not
+provided by the current-probe action.

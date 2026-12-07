@@ -397,6 +397,10 @@ object SibionicsRegistry {
                 remove(PREF_ALGORITHM_SENSITIVITY_PREFIX + id)
                 remove(PREF_LOCAL_REBUILD_FINGERPRINT_PREFIX + id)
                 remove(PREF_INTEGRATED_CALIBRATION_BASELINE_PREFIX + id)
+                remove("sibionics_pending_probe_code_$id")
+                remove("sibionics_pending_probe_at_$id")
+                remove("sibionics_pending_probe_start_$id")
+                remove("sibionics_probe_rebuild_pending_$id")
                 // Goes with the start date it guards: a re-added sensor that keeps the old
                 // session's start must also keep the backoff after the reset it was sent.
                 remove(PREF_AUTO_RESET_NOT_BEFORE_PREFIX + id)
@@ -598,6 +602,7 @@ object SibionicsRegistry {
         prefs(context).edit().putLong("sibionics_maintenance_reset_at_$id", at)
             .putLong("sibionics_maintenance_reset_at_${currentProbeStorageId(context, id)}", at).apply()
     }
+    @Synchronized
     internal fun archiveProbe(context: Context, id: String, clearProbe: Boolean) {
         val p = prefs(context)
         val e = p.edit()
@@ -626,6 +631,7 @@ object SibionicsRegistry {
                 .remove("sibionics_probe_qr_at_$storageId")
                 .remove(PREF_LAST_READING_TIME_PREFIX + storageId).remove(PREF_LAST_GLUCOSE_MGDL_PREFIX + storageId).remove(PREF_LAST_RAW_MGDL_PREFIX + storageId)
                 .remove("sibionics_previous_probe_$storageId")
+            e.remove("sibionics_probe_rebuild_pending_$storageId")
             e.remove("sibionics_probe_changed_$storageId").remove("sibionics_maintenance_reset_at_$storageId")
                 .putBoolean("sibionics_new_probe_clock_$storageId", true)
         }
@@ -918,6 +924,7 @@ object SibionicsRegistry {
     }
 
     /** Explicitly binds parameters to this wear, without replacing transmitter identity. */
+    @Synchronized
     internal fun persistCurrentProbeQr(context: Context, sensorId: String, raw: String,
         at: Long = System.currentTimeMillis(), aliases: Set<String> = emptySet()): Boolean {
         val parsed = decodeProbeQr(raw) ?: return false
@@ -947,17 +954,85 @@ object SibionicsRegistry {
             // startup must replay source inputs, not restore old coefficients.
             edit.remove(PREF_ALGORITHM_STATE_PREFIX + storageId)
                 .remove(PREF_LOCAL_REBUILD_FINGERPRINT_PREFIX + storageId)
+                .putBoolean("sibionics_probe_rebuild_pending_$storageId", true)
         }
         return edit.commit()
     }
 
-    fun updateCurrentProbeQr(context: Context, sensorId: String, raw: String): Boolean {
+    internal fun probeRebuildPending(context: Context, sensorId: String): Boolean =
+        prefs(context).getBoolean("sibionics_probe_rebuild_pending_$sensorId", false) ||
+            prefs(context).getBoolean("sibionics_probe_rebuild_pending_${currentProbeStorageId(context, sensorId)}", false)
+
+    @Synchronized
+    internal fun completeProbeRebuild(context: Context, sensorId: String,
+        expectedStartMs: Long? = null, expectedCode: String? = null): Boolean {
+        if (expectedStartMs != null && (currentProbeStartMs(context, sensorId) != expectedStartMs ||
+                loadProbeCode(context, sensorId) != expectedCode)) return false
+        val record = findRecord(context, sensorId)
+        val ids = setOfNotNull(sensorId, record?.sensorId, record?.legacyNativeName, record?.displayName)
+        val edit = prefs(context).edit()
+        ids.forEach { edit.remove("sibionics_probe_rebuild_pending_$it") }
+        return edit.commit()
+    }
+
+    data class PendingProbeQr(val code: String, val confirmedAtMs: Long, val expectedStartMs: Long)
+
+    fun currentProbeStartMs(context: Context, sensorId: String): Long =
+        loadStartTimeMs(context, sensorId).takeIf { it > 0L }
+            ?: loadStartTimeMs(context, currentProbeStorageId(context, sensorId))
+
+    internal fun pendingProbeQr(context: Context, sensorId: String): PendingProbeQr? {
+        val id = currentProbeStorageId(context, sensorId)
+        val p = prefs(context)
+        val code = p.getString("sibionics_pending_probe_code_$id", null) ?: return null
+        if (SibionicsProbeCalibration.sensitivity(code) == null) return null
+        return PendingProbeQr(code, p.getLong("sibionics_pending_probe_at_$id", 0L),
+            p.getLong("sibionics_pending_probe_start_$id", 0L))
+    }
+
+    private fun clearPendingProbeQr(context: Context, sensorId: String): Boolean {
+        val id = currentProbeStorageId(context, sensorId)
+        return prefs(context).edit().remove("sibionics_pending_probe_code_$id")
+            .remove("sibionics_pending_probe_at_$id").remove("sibionics_pending_probe_start_$id").commit()
+    }
+
+    /** Save intent without applying new coefficients to a possibly stale, pre-reconnect wear. */
+    @Synchronized
+    internal fun stageCurrentProbeQr(context: Context, sensorId: String, raw: String,
+        expectedStartMs: Long? = null, at: Long = System.currentTimeMillis()): Boolean {
+        val parsed = decodeProbeQr(raw) ?: return false
         val record = findRecord(context, sensorId) ?: return false
-        val callbacks = SensorBluetooth.mygatts().orEmpty().filterIsInstance<SibionicsBleManager>()
+        if (record.variant != SibionicsConstants.Variant.SIBIONICS2 || probeChanged(context, sensorId)) return false
+        val start = currentProbeStartMs(context, sensorId)
+        if (expectedStartMs != null && expectedStartMs != start) return false
+        if (loadProbeCode(context, sensorId) == parsed.code) {
+            return persistCurrentProbeQr(context, sensorId, raw, at) && clearPendingProbeQr(context, sensorId)
+        }
+        val id = record.sensorId
+        return prefs(context).edit().putString("sibionics_pending_probe_code_$id", parsed.code)
+            .putLong("sibionics_pending_probe_at_$id", at).putLong("sibionics_pending_probe_start_$id", start).commit()
+    }
+
+    /** A fresh live sample establishes which wear the saved QR can modify, including after restart. */
+    @Synchronized
+    internal fun activatePendingProbeQr(context: Context, sensorId: String,
+        observedStartMs: Long, sampleMs: Long, aliases: Set<String> = emptySet()): Boolean {
+        val pending = pendingProbeQr(context, sensorId) ?: return false
+        if (observedStartMs <= 0L || sampleMs < pending.confirmedAtMs ||
+            observedStartMs > pending.confirmedAtMs ||
+            observedStartMs + SibionicsSessionPolicy.LAST_SEEN_SLACK_MS < pending.expectedStartMs) return false
+        val known = currentProbeStartMs(context, sensorId)
+        if (known > 0L && kotlin.math.abs(observedStartMs - known) > SibionicsSessionPolicy.LAST_SEEN_SLACK_MS) return false
+        if (!persistCurrentProbeQr(context, sensorId, pending.code, pending.confirmedAtMs, aliases)) return false
+        return clearPendingProbeQr(context, sensorId)
+    }
+
+    fun updateCurrentProbeQr(context: Context, sensorId: String, raw: String, expectedStartMs: Long? = null): Boolean {
+        val record = findRecord(context, sensorId) ?: return false
+        if (!stageCurrentProbeQr(context, sensorId, raw, expectedStartMs)) return false
+        SensorBluetooth.mygatts().orEmpty().filterIsInstance<SibionicsBleManager>()
             .filter { record.matchesId(it.SerialNumber) || it.matchesManagedSensorId(sensorId) }
-        if (!persistCurrentProbeQr(context, sensorId, raw,
-                aliases = callbacks.mapNotNull { it.SerialNumber }.toSet())) return false
-        callbacks.forEach { it.refreshProbeCalibration(context, bindToCurrentWear = true) }
+            .forEach { it.refreshProbeCalibration(context, bindToCurrentWear = true) }
         ManagedSensorUiSignals.markDeviceListDirty()
         UiRefreshBus.requestStatusRefresh()
         return true
@@ -968,7 +1043,8 @@ object SibionicsRegistry {
         val start = loadStartTimeMs(context, sensorId).takeIf { it > 0L }
             ?: loadStartTimeMs(context, record.sensorId)
         return SibionicsProbeStatusText.Saved(record.sensorId, start, loadProbeCode(context, sensorId),
-            prefs(context).getLong("sibionics_probe_qr_at_${record.sensorId}", 0L), probeChanged(context, sensorId))
+            prefs(context).getLong("sibionics_probe_qr_at_${record.sensorId}", 0L), probeChanged(context, sensorId),
+            pendingProbeQr(context, sensorId))
     }
 
     @JvmOverloads

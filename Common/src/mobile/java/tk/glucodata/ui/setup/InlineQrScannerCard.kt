@@ -102,7 +102,8 @@ fun InlineQrScannerCard(
     onManualFallback: (() -> Unit)? = null,
     manualFallbackLabel: String? = null,
     showGalleryPicker: Boolean = true,
-    onTouchInteractionChanged: ((Boolean) -> Unit)? = null
+    onTouchInteractionChanged: ((Boolean) -> Unit)? = null,
+    acceptsScan: (String) -> Boolean = { true }
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -113,6 +114,7 @@ fun InlineQrScannerCard(
     var galleryBusy by remember { mutableStateOf(false) }
     val galleryBusyState = rememberUpdatedState(galleryBusy)
     val scannerEnabledState = rememberUpdatedState(scannerEnabled)
+    val acceptsScanState = rememberUpdatedState(acceptsScan)
 
     var hasPermission by remember { mutableStateOf(context.hasCameraPermission()) }
     var previewView by remember { mutableStateOf<PreviewView?>(null) }
@@ -179,7 +181,7 @@ fun InlineQrScannerCard(
             galleryBusy = true
             scope.launch {
                 try {
-                    val text = decodeBitmapQr(context, uri)
+                    val text = decodeBitmapQr(context, uri, acceptsScanState.value)
                     if (scannerEnabledState.value) {
                         if (text == null) {
                             Toast.makeText(context, R.string.no_qr_found, Toast.LENGTH_SHORT).show()
@@ -304,12 +306,13 @@ fun InlineQrScannerCard(
 
                                     activeBarcodeScanner.process(inputImage)
                                         .addOnSuccessListener(mainExecutor) { barcodes ->
-                                            val rawValue = barcodes
-                                                .firstNotNullOfOrNull { barcode ->
+                                            val rawValues = barcodes
+                                                .mapNotNull { barcode ->
                                                     tk.glucodata.PhotoScan
                                                         .trimOuterScannerWhitespace(barcode.rawValue)
                                                         ?.takeIf { value -> value.isNotEmpty() }
                                                 }
+                                            val rawValue = rawValues.firstOrNull(acceptsScanState.value) ?: rawValues.firstOrNull()
                                             if (rawValue != null && !consumed && !galleryBusyState.value &&
                                                 scannerEnabledState.value && !disposed &&
                                                 bindingGeneration.get() == generation

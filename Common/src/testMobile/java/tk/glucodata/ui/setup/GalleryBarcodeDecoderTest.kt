@@ -3,6 +3,8 @@ package tk.glucodata.ui.setup
 import android.app.Application
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Paint
 import android.graphics.Color
 import android.graphics.Matrix
 import android.net.Uri
@@ -37,9 +39,9 @@ class GalleryBarcodeDecoderTest {
         return Bitmap.createBitmap(pixels, code.width, code.height, Bitmap.Config.ARGB_8888)
     }
 
-    private fun imageUri(bitmap: Bitmap): Uri {
+    private fun imageUri(bitmap: Bitmap, jpeg: Boolean = false): Uri {
         val file = temporaryFolder.newFile()
-        file.outputStream().use { assertTrue(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it)) }
+        file.outputStream().use { assertTrue(bitmap.compress(if (jpeg) Bitmap.CompressFormat.JPEG else Bitmap.CompressFormat.PNG, 95, it)) }
         bitmap.recycle()
         return Uri.fromFile(file)
     }
@@ -129,4 +131,63 @@ class GalleryBarcodeDecoderTest {
         assertEquals("AB34567", AnytimeRegistry.loadQrContent(context, id))
         assertEquals(7000, AnytimeRegistry.loadLastGlucoseId(context, id))
     }
+    @Test fun probeDataMatrixInPhotoCornerWithPackagingTextIsReadable() {
+        val payload="\u001D0106972831641476112602081727080710LT46260201C\u001D21EU2VCZUQPSHD5Q"
+        val label=Bitmap.createScaledBitmap(barcode(payload,BarcodeFormat.DATA_MATRIX),240,240,false)
+        val photo=Bitmap.createBitmap(1080,1600,Bitmap.Config.ARGB_8888).apply { eraseColor(Color.WHITE) }
+        Canvas(photo).apply {
+            drawBitmap(label,120f,1200f,null)
+            val paint=Paint().apply { color=Color.BLACK;textSize=28f }
+            drawText("GS1-P2",410f,1230f,paint)
+            drawText("LOT 12345678",410f,1280f,paint)
+            drawText("Probe label",410f,1330f,paint)
+        }
+        label.recycle()
+        assertEquals(payload,GalleryBarcodeDecoder.decode(context,imageUri(photo)))
+    }
+
+    @Test fun cornerDataMatrixRemainsReadableAtEveryPhotoOrientation() {
+        val payload="\u001D0106972831641476112602081727080710LT46260201C\u001D21EU2VCZUQPSHD5Q"
+        for ((x,y) in listOf(25f to 30f,810f to 30f,25f to 1300f,810f to 1300f)) {
+            val code=Bitmap.createScaledBitmap(barcode(payload,BarcodeFormat.DATA_MATRIX),240,240,false)
+            val photo=Bitmap.createBitmap(1080,1600,Bitmap.Config.ARGB_8888).apply { eraseColor(Color.WHITE) }
+            Canvas(photo).apply {
+                drawBitmap(code,x,y,null)
+                drawText("GS1-P2 packaging",400f,800f,Paint().apply { color=Color.BLACK;textSize=26f })
+            }
+            code.recycle()
+            val rotated=Bitmap.createBitmap(photo,0,0,photo.width,photo.height,Matrix().apply { postRotate(90f) },false)
+            photo.recycle()
+            assertEquals("corner $x,$y",payload,GalleryBarcodeDecoder.decode(context,imageUri(rotated)))
+        }
+    }
+
+    @Test fun probeValidationSkipsAnotherBarcodeInsteadOfRejectingTheWholePhoto() {
+        val payload="\u001D0106972831641476112602081727080710LT46260201C\u001D21EU2VCZUQPSHD5Q"
+        val photo=Bitmap.createBitmap(1080,1600,Bitmap.Config.ARGB_8888).apply { eraseColor(Color.WHITE) }
+        val unrelated=barcode("unrelated-download-link")
+        val probe=Bitmap.createScaledBitmap(barcode(payload,BarcodeFormat.DATA_MATRIX),240,240,false)
+        Canvas(photo).apply { drawBitmap(unrelated,300f,450f,null);drawBitmap(probe,100f,1250f,null) }
+        unrelated.recycle();probe.recycle()
+        val uri=imageUri(photo)
+        assertEquals("unrelated-download-link",GalleryBarcodeDecoder.decode(context,uri))
+        assertEquals(payload,GalleryBarcodeDecoder.decode(context,uri) {
+            tk.glucodata.drivers.sibionics.SibionicsRegistry.decodeProbeQr(it)!=null
+        })
+    }
+
+    @Test fun jpegPhotoWithASlightlyTiltedProbeLabelIsReadable() {
+        val payload="\u001D0106972831641476112602081727080710LT46260201C\u001D21EU2VCZUQPSHD5Q"
+        val code=Bitmap.createScaledBitmap(barcode(payload,BarcodeFormat.DATA_MATRIX),280,280,false)
+        val tilted=Bitmap.createBitmap(code,0,0,code.width,code.height,Matrix().apply { postRotate(3f) },false)
+        val photo=Bitmap.createBitmap(1080,1600,Bitmap.Config.ARGB_8888).apply { eraseColor(Color.LTGRAY) }
+        Canvas(photo).apply {
+            drawRect(70f,1160f,980f,1520f,Paint().apply { color=Color.WHITE })
+            drawBitmap(tilted,110f,1200f,null)
+            drawText("GS1-P2",500f,1270f,Paint().apply { color=Color.BLACK;textSize=30f })
+        }
+        code.recycle();tilted.recycle()
+        assertEquals(payload,GalleryBarcodeDecoder.decode(context,imageUri(photo,jpeg=true)))
+    }
+
 }

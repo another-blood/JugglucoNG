@@ -200,6 +200,97 @@ class SibionicsProbePersistenceTest {
         assertEquals(before, prefs.values)
     }
 
+    @Test fun stagedQrWaitsForANewLiveSampleAndSurvivesAnAppRestart() {
+        val prefs=FakePreferences();val context=PrefsContext(prefs)
+        val record=SibionicsRegistry.ensureSensorRecord(context,"P225043JMV",null,"P225043JMV",SibionicsConstants.Variant.SIBIONICS2)
+        val id=record.sensorId;val start=1_790_000_000_000L;val scanned=start+700*60_000L
+        SibionicsRegistry.saveStartTimeMs(context,id,start)
+        SibionicsRegistry.saveAlgorithmCheckpoint(context,id,700,byteArrayOf(1,2,3))
+        assertTrue(SibionicsRegistry.stageCurrentProbeQr(context,id,"EU2VCZUQPSHD5Q",start,scanned))
+        assertNull(SibionicsRegistry.loadProbeCode(context,id))
+        assertArrayEquals(byteArrayOf(1,2,3),SibionicsRegistry.loadAlgorithmState(context,id))
+        val restarted=PrefsContext(prefs)
+        assertEquals("EU2VCZUQPSHD5Q",SibionicsRegistry.pendingProbeQr(restarted,id)!!.code)
+        assertFalse(SibionicsRegistry.activatePendingProbeQr(restarted,id,start,scanned-1))
+        assertTrue(SibionicsRegistry.activatePendingProbeQr(restarted,id,start,scanned+60_000L))
+        assertEquals("EU2VCZUQPSHD5Q",SibionicsRegistry.loadProbeCode(restarted,id))
+        assertNull(SibionicsRegistry.pendingProbeQr(restarted,id))
+        assertNull(SibionicsRegistry.loadAlgorithmState(restarted,id))
+        assertTrue(SibionicsRegistry.probeRebuildPending(PrefsContext(prefs),id))
+        // A crash after the fingerprint commit but before native mirroring
+        // must retry even though the saved settings already match.
+        SibionicsRegistry.saveLocalRebuildFingerprint(restarted,id,"new-qr-fingerprint")
+        assertTrue(SibionicsStartupRecovery.needsLocalRebuild(
+            SibionicsRegistry.loadLocalRebuildFingerprint(restarted,id),"new-qr-fingerprint",false,
+            SibionicsRegistry.probeRebuildPending(restarted,id)))
+        assertFalse(SibionicsRegistry.completeProbeRebuild(restarted,id,start,null))
+        assertTrue(SibionicsRegistry.probeRebuildPending(restarted,id))
+        assertFalse(SibionicsRegistry.completeProbeRebuild(restarted,id,start+15*86400_000L,"EU2VCZUQPSHD5Q"))
+        assertTrue(SibionicsRegistry.probeRebuildPending(restarted,id))
+        SibionicsRegistry.completeProbeRebuild(restarted,id)
+        assertFalse(SibionicsRegistry.probeRebuildPending(PrefsContext(prefs),id))
+        assertFalse(SibionicsStartupRecovery.needsLocalRebuild(
+            SibionicsRegistry.loadLocalRebuildFingerprint(restarted,id),"new-qr-fingerprint",false,
+            SibionicsRegistry.probeRebuildPending(restarted,id)))
+        assertEquals(700,SibionicsRegistry.loadLastIndex(restarted,id))
+        assertEquals(start,SibionicsRegistry.currentProbeStartMs(restarted,id))
+    }
+
+    @Test fun qrScannedBeforeBleDetectsANewProbeCannotReconfigureTheOldWear() {
+        val prefs=FakePreferences();val context=PrefsContext(prefs)
+        val record=SibionicsRegistry.ensureSensorRecord(context,"P225043JMV",null,"P225043JMV",SibionicsConstants.Variant.SIBIONICS2)
+        val id=record.sensorId;val oldStart=1_790_000_000_000L;val newStart=oldStart+15*86400_000L
+        val oldCode="EU2VCZUQPSHD5Q";val newCode=secondFactoryCode()
+        assertTrue(SibionicsRegistry.persistCurrentProbeQr(context,id,oldCode,at=oldStart+60_000L))
+        SibionicsRegistry.saveStartTimeMs(context,id,oldStart)
+        SibionicsRegistry.saveAlgorithmCheckpoint(context,id,20000,byteArrayOf(4,5))
+        assertTrue(SibionicsRegistry.stageCurrentProbeQr(context,id,newCode,oldStart,newStart+600_000L))
+        assertEquals(oldCode,SibionicsRegistry.loadProbeCode(context,id))
+        assertArrayEquals(byteArrayOf(4,5),SibionicsRegistry.loadAlgorithmState(context,id))
+        assertFalse(SibionicsRegistry.activatePendingProbeQr(context,id,oldStart,newStart-60_000L))
+        SibionicsRegistry.archiveProbe(context,id,true)
+        SibionicsRegistry.saveStartTimeMs(context,id,newStart)
+        assertNull(SibionicsRegistry.loadProbeCode(context,id))
+        assertTrue(SibionicsRegistry.activatePendingProbeQr(context,id,newStart,newStart+660_000L))
+        assertEquals(newCode,SibionicsRegistry.loadProbeCode(context,id))
+        assertTrue(prefs.values.any { (key,value)->key.startsWith("sibionics_archive_") && key.endsWith("sibionics_managed_probe_code_$id") && value==oldCode })
+    }
+
+    @Test fun aLaterWearAndAnOldScanDialogCannotReuseThePendingQr() {
+        val prefs=FakePreferences();val context=PrefsContext(prefs)
+        val record=SibionicsRegistry.ensureSensorRecord(context,"P225043JMV",null,"P225043JMV",SibionicsConstants.Variant.SIBIONICS2)
+        val id=record.sensorId;val start=1_790_000_000_000L
+        SibionicsRegistry.saveStartTimeMs(context,id,start)
+        assertTrue(SibionicsRegistry.stageCurrentProbeQr(context,id,"EU2VCZUQPSHD5Q",start,start+60_000L))
+        SibionicsRegistry.archiveProbe(context,id,true)
+        val later=start+15*86400_000L;SibionicsRegistry.saveStartTimeMs(context,id,later)
+        assertFalse(SibionicsRegistry.activatePendingProbeQr(context,id,later,later+60_000L))
+        assertNull(SibionicsRegistry.loadProbeCode(context,id))
+        val before=HashMap(prefs.values)
+        assertFalse(SibionicsRegistry.stageCurrentProbeQr(context,id,secondFactoryCode(),start,later+120_000L))
+        assertEquals(before,prefs.values)
+    }
+
+    @Test fun stagedQrKeepsManualSensitivityAndInvalidImagesCannotReplaceThePendingCode() {
+        val prefs=FakePreferences();val context=PrefsContext(prefs)
+        val record=SibionicsRegistry.ensureSensorRecord(context,"P225043JMV",null,"P225043JMV",SibionicsConstants.Variant.SIBIONICS2)
+        val id=record.sensorId;val start=1_790_000_000_000L
+        SibionicsRegistry.saveStartTimeMs(context,id,start)
+        SibionicsRegistry.saveAlgorithmSensitivityOverride(context,id,1.5f)
+        SibionicsRegistry.saveAlgorithmCheckpoint(context,id,200,byteArrayOf(7))
+        assertTrue(SibionicsRegistry.stageCurrentProbeQr(context,id,"EU2VCZUQPSHD5Q",start,start+60_000L))
+        val before=HashMap(prefs.values)
+        assertFalse(SibionicsRegistry.stageCurrentProbeQr(context,id,"not-a-probe",start,start+90_000L))
+        assertEquals(before,prefs.values)
+        assertTrue(SibionicsRegistry.activatePendingProbeQr(context,id,start,start+120_000L))
+        assertEquals(1.5f,SibionicsRegistry.loadAlgorithmSensitivityOverride(context,id)!!,0f)
+        assertArrayEquals(byteArrayOf(7),SibionicsRegistry.loadAlgorithmState(context,id))
+    }
+
+    private fun secondFactoryCode(): String = javaClass.getResourceAsStream("/sibionics/probe-sensitivity-native.tsv")!!
+        .bufferedReader().useLines { lines -> lines.filter { !it.startsWith("#") && it.isNotBlank() }
+            .map { it.substringBefore('\t') }.first { it!="EU2VCZUQPSHD5Q" && SibionicsProbeSensitivity.tryDecode(it)!=null } }
+
     private class PrefsContext(private val prefs: SharedPreferences) : ContextWrapper(null) {
         override fun getSharedPreferences(name: String?, mode: Int): SharedPreferences = prefs
     }

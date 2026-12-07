@@ -11,6 +11,16 @@ class SibionicsProbeStatusTextTest {
     private val runtime = SibionicsProbeStatusText.Runtime(code, 1.73f, false, false,
         "V116A · STOCK", true, 120, 1.69f, false, -1, false, false, true)
 
+    @Test fun pendingQrNeverClaimsAdoptionOrFinishedHistory() {
+        val pending=SibionicsRegistry.PendingProbeQr(code,start+90_000L,start)
+        val text=SibionicsProbeStatusText.format(saved.copy(pendingQr=pending),runtime)
+        assertTrue(text.contains("待验证的新码尚未采用"))
+        assertTrue(text.contains("等待新实时采样确认周期"))
+        assertFalse(text.contains("当前连续算法已采用"));assertFalse(text.contains("本机已有按当前参数完成"))
+        val invalid=SibionicsProbeStatusText.format(saved,runtime.copy(historyScopeConfirmed=false))
+        assertTrue(invalid.contains("周期归属未通过校验"));assertFalse(invalid.contains("本机已有按当前参数完成"))
+    }
+
     @Test fun offlineSavedQrDoesNotClaimRunningAdoptionOrCompletedHistory() {
         val text = SibionicsProbeStatusText.format(saved)
         assertTrue(text.contains("工厂初始灵敏度：1.73"))

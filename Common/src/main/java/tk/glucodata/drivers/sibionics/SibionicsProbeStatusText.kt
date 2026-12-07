@@ -14,6 +14,7 @@ internal object SibionicsProbeStatusText {
         val code: String?,
         val confirmedAtMs: Long,
         val probeChangePending: Boolean,
+        val pendingQr: SibionicsRegistry.PendingProbeQr? = null,
     )
 
     data class Runtime(
@@ -30,6 +31,7 @@ internal object SibionicsProbeStatusText {
         val historyTransferActive: Boolean,
         val rebuildPending: Boolean,
         val historyConfigurationMatches: Boolean,
+        val historyScopeConfirmed: Boolean = true,
     )
 
     fun format(saved: Saved, runtime: Runtime? = null, showCode: Boolean = false,
@@ -60,6 +62,12 @@ internal object SibionicsProbeStatusText {
             lines += "二维码标识：${hash(it)}"
             if (showCode) lines += "已保存探头码：$it"
         }
+        saved.pendingQr?.let { pending ->
+            lines += "待验证二维码：${hash(pending.code)} · 工厂初始灵敏度 ${SibionicsProbeCalibration.sensitivity(pending.code)?.let { number(it) } ?: "未知"}"
+            if (showCode) lines += "待验证探头码：${pending.code}"
+            lines += if (saved.startTimeMs > pending.confirmedAtMs) "待验证码早于本周期启动，请重新扫描确认；旧数据保留"
+                else "等待录入后的新实时采样核对周期；此前保持运行参数，不重算旧周期"
+        }
         lines += "工厂初始灵敏度：" + (factory?.let { number(it) } ?: "未知")
         if (runtime == null) {
             lines += "运行参数：驱动尚未运行，已保存参数不代表当前计算已采用"
@@ -85,6 +93,7 @@ internal object SibionicsProbeStatusText {
             lines += "最近算法内部有效灵敏度：${number(it, 3)}"
         }
         lines += "参数采用：" + when {
+            saved.pendingQr != null -> "待验证的新码尚未采用，继续显示原有运行参数"
             saved.probeChangePending -> "新探头归属待处理，不能确认旧码适用于当前探头"
             saved.code != runtime.code -> "参数已保存，等待运行驱动接收"
             calculatorPending -> "探头码已载入，运行计算器仍待更新"
@@ -95,6 +104,8 @@ internal object SibionicsProbeStatusText {
             else -> "当前连续算法已采用已载入的探头参数"
         }
         lines += "历史重算：" + when {
+            saved.pendingQr != null -> "等待新实时采样确认周期，不改写已归档历史"
+            !runtime.historyScopeConfirmed -> "原始采样周期归属未通过校验，已有历史保留"
             saved.probeChangePending -> "新探头归属待处理，不能确认旧周期重算适用于本周期"
             saved.code != runtime.code -> "等待驱动接收新参数，原有历史保留"
             calculatorPending -> "等待计算器加载新参数，原有历史保留"

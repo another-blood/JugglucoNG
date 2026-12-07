@@ -556,7 +556,7 @@ fun ScanSensorStep(
             scope.launch {
                 galleryDecodeInProgress = true
                 try {
-                    val decoded = decodeBitmapQr(context, uri)
+                    val decoded = decodeBitmapQr(context, uri, selectedType::acceptsSetupQr)
                     if (decoded != null) {
                         submitManagedQr(decoded)
                     } else {
@@ -597,6 +597,7 @@ fun ScanSensorStep(
                     .height(if (compact) 320.dp else 380.dp),
                 scannerEnabled = !galleryDecodeInProgress,
                 showGalleryPicker = false,
+                acceptsScan = selectedType::acceptsSetupQr,
                 onScanResult = { raw ->
                     if (handledScan) true else submitManagedQr(raw).also { handledScan = it }
                 },

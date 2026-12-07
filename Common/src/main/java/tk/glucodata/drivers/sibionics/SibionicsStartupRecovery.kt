@@ -1,6 +1,11 @@
 package tk.glucodata.drivers.sibionics
 
 internal object SibionicsStartupRecovery {
+    /** A fingerprint may have been committed before native mirroring finished. */
+    fun needsLocalRebuild(savedFingerprint: String, currentFingerprint: String,
+        forced: Boolean, probeRevisionPending: Boolean): Boolean =
+        forced || probeRevisionPending || savedFingerprint != currentFingerprint
+
     /** Only replay the exact input range represented by the persisted cursor. */
     fun sourcesForCheckpoint(
         samples: List<SibionicsSourceSample>,
