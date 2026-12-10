@@ -31,6 +31,27 @@ class CgmProvenanceExportTest {
         return row
     }
 
+    private fun assertPackagedSourceSchemaAccepts(row: JSONObject) {
+        val schema = context.assets.open("health-insights/record.schema.json").bufferedReader().use { JSONObject(it.readText()) }
+            .getJSONObject("properties").getJSONObject("source")
+        assertFalse(schema.getBoolean("additionalProperties"))
+        val fields = schema.getJSONObject("properties")
+        val source = row.getJSONObject("source")
+        source.keys().forEach { key ->
+            assertTrue("APK schema must declare emitted source field $key", fields.has(key))
+            val field = fields.getJSONObject(key)
+            if (field.has("enum")) {
+                val choices = field.getJSONArray("enum")
+                assertTrue("APK schema enum must accept $key", (0 until choices.length()).any { choices.get(it) == source.get(key) })
+                return@forEach
+            }
+            val type = field.get("type")
+            val expected = if (source.isNull(key)) "null" else "string"
+            assertTrue("APK source type must accept $key=$expected", if (type is String) type == expected
+                else (type as org.json.JSONArray).toString().contains("\"$expected\""))
+        }
+    }
+
     @Test fun legacyHistoryCannotGainTodaysWearOrQrEvenIfItsTimeFallsInsideThatWear() {
         val aliases = HealthInsightStore(context)
         try {
@@ -52,7 +73,7 @@ class CgmProvenanceExportTest {
             val saved = CgmHistoryProvenance.row(serial, CgmComputedReading(start + 60_000, 100f, 90f, binding = first))
             store.capture(acquisition("private-factory-QR-B", 1.25), listOf(CgmAcquiredSample(start + 60_000, 1, "raw", 100f, 90f, true)))
             val exporter = CgmProvenanceExport(context, aliases); val row = document()
-            exporter.annotate(row, saved); exporter.writeCatalog(folder)
+            exporter.annotate(row, saved); assertPackagedSourceSchemaAccepts(row); exporter.writeCatalog(folder)
             val source = row.getJSONObject("source")
             assertEquals(aliases.alias("juggluco", "parameter_version", first.parameterVersionId!!), source.getString("parameter_version_alias"))
             assertEquals(1.19, row.getJSONObject("attributes").getJSONObject("channel_provenance")
@@ -81,6 +102,7 @@ class CgmProvenanceExportTest {
                 CgmComputedReading(start + 60_000, 100f, 90f, binding = binding)))
             assertFalse(row.getJSONObject("source").isNull("parameter_version_alias"))
             assertTrue(row.getJSONObject("source").isNull("probe_qr_alias"))
+            assertPackagedSourceSchemaAccepts(row)
             assertEquals("explicit_sample_binding", row.getJSONObject("attributes").getString("cgm_provenance_status"))
             assertFalse(row.getJSONObject("quality").getJSONArray("flags").toString().contains("historical_algorithm_configuration_unknown"))
         } finally { aliases.close(); CgmProvenance.close(context) }
