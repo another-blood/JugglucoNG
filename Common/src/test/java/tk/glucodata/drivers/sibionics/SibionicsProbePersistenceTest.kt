@@ -39,6 +39,11 @@ class SibionicsProbePersistenceTest {
         val scanned = SibionicsRegistry.ensureSensorRecord(context, qr, null, null, variant, bleNameOverride = ble)
         assertNotEquals(active.sensorId, scanned.sensorId)
         assertEquals(1, SibionicsRegistry.persistedRecords(context).size)
+        assertNull(SibionicsRegistry.loadProbeCode(context, active.sensorId))
+        val pending = SibionicsRegistry.pendingProbeQr(context, active.sensorId)!!
+        assertEquals("EU2VCZUQPSHD5Q", pending.code)
+        assertTrue(SibionicsRegistry.activatePendingProbeQr(context, active.sensorId,
+            pending.confirmedAtMs - 600_000L, pending.confirmedAtMs + 60_000L))
         val probe = SibionicsRegistry.loadProbeCode(context, active.sensorId)
         assertEquals("EU2VCZUQPSHD5Q", probe)
         assertEquals(1.73f, SibionicsSensitivity.sensitivityFor(active.shortCode, variant, probe), 0.00001f)

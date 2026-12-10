@@ -49,6 +49,9 @@ class SibionicsWearArchiveTest {
         val active = SibionicsRegistry.ensureSensorRecord(context, ble, null, ble, variant)
         val qr = "\u001D0106972831641476112602081727080710LT46260201C\u001D21EU2VCZUQPSHD5Q"
         val scanned = SibionicsRegistry.ensureSensorRecord(context, qr, null, null, variant, bleNameOverride = ble)
+        val pending = SibionicsRegistry.pendingProbeQr(context, active.sensorId)!!
+        assertTrue(SibionicsRegistry.activatePendingProbeQr(context, active.sensorId,
+            pending.confirmedAtMs - 600_000L, pending.confirmedAtMs + 60_000L))
         assertEquals("EU2VCZUQPSHD5Q", SibionicsRegistry.loadProbeCode(context, active.sensorId))
         val prefs = context.getSharedPreferences("tk.glucodata_preferences", 0)
         prefs.edit().putFloat("sibionics_managed_algorithm_sensitivity_${scanned.sensorId}", 1.5f).commit()

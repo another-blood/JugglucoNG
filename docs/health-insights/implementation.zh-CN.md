@@ -108,3 +108,23 @@ Wear 沿用现有血糖显示、提醒、同步与复杂功能，新增手机连
 release 配置以移除旧 WatchFaceService；新版 Wear 使用兼容表盘加复杂功能。此次交付的是
 手机/手表相同 DUB 包名与证书的应用，不承诺旧自绘表盘在 Watch8 上可用。
 具体入口、构建、验证范围和设备验收见 [Android 与 Watch8](android-health-and-watch.zh-CN.md)。
+
+## CGM 身份与参数版本（2026-12-10）
+
+设备、佩戴周期、二维码输入、不可变参数版本和采样身份分别保存在共享身份库，
+鱼跃与硅基仍各自判定探头生命周期。手机血糖主库 v33 为记录增加五个可空引用；
+旧数据不按当前二维码或开始时间回标，无法确认时为未知。迁移不改原始 epoch、
+Auto/Raw 数值、记录 ID、已记录显示值或日志，不触发历史重算。
+
+每条经会话核验的新采样携带当时的关联及实际配置版本。异步写入使用冻结的引用，
+不在落库时重新读取当前设置。首次新实时采样确认之前的归属，以及旧版本未记录的
+参数，保守地保留未知。只有明确确认的当前周期修订可按完整原始输入更新对应值，
+且不平移既有时间；普通重连、乱序/重复回填不能借新参数覆盖旧周期。
+
+导出清单 v0.5.0 新增 `cgm-devices.jsonl`、`cgm-wears.jsonl`、`cgm-probe-qrs.jsonl`、
+`cgm-parameter-versions.jsonl`、`cgm-samples.jsonl`。血糖行 `source` 中的
+`device_alias`、`wear_session_alias`、`probe_qr_alias`、`parameter_version_alias`、
+`sample_alias` 用于关联这些目录，均只来源于明确保存的引用。目录仅覆盖本包所选
+血糖引用，不把完整二维码、蓝牙地址或未证明的旧归属带入导出。
+
+协议、迁移边界与测试说明见[CGM 身份审查](../reviews/sibionics-probe-calibration-evidence.md#explicit-acquisition-identity--2026-12-10)。

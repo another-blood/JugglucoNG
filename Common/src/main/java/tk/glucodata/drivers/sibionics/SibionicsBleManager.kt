@@ -74,6 +74,8 @@ class SibionicsBleManager(
         val live: Boolean,
         /** Credible interval in mg/dL; null for every model that does not estimate one. */
         val uncertainty: tk.glucodata.GlucoseUncertainty? = null,
+        val provenance: tk.glucodata.CgmSampleBinding? = null,
+        val provenanceStorageId: String? = null,
     )
 
     private data class AlgorithmRebuildResult(
@@ -149,7 +151,7 @@ class SibionicsBleManager(
 
         private fun sampleJournalFile(context: Context, sensorId: String): File {
             val digest = MessageDigest.getInstance("SHA-256")
-                .digest(sensorId.toByteArray(Charsets.UTF_8))
+                .digest(SibionicsRegistry.journalStorageKey(context, sensorId).toByteArray(Charsets.UTF_8))
                 .take(12)
                 .joinToString("") { "%02x".format(it.toInt() and 0xFF) }
             return File(context.filesDir, "sibionics-managed/$digest/source-samples-v1.bin")
@@ -271,6 +273,7 @@ class SibionicsBleManager(
     @Volatile private var rebuildAfterNextSourceSample: Boolean = false
     @Volatile private var forceInitialLocalRebuild: Boolean = false
     @Volatile private var historyRebuildScopeRejected: Boolean = false
+    @Volatile private var provenanceLiveVerified: Boolean = false
     @Volatile private var startupRecoveryIndex: Int = 0
     @Volatile private var startupRecoveryRunning: Boolean = false
     private var startupRecoveryGeneration: Long = 0L
@@ -386,7 +389,7 @@ class SibionicsBleManager(
         )
         shortCode = SibionicsRegistry.loadShortCode(context, SerialNumber)
         probeCode = SibionicsRegistry.loadProbeCode(context, SerialNumber)
-        automaticSensitivity = SibionicsSensitivity.sensitivityFor(shortCode, variant, probeCode)
+        automaticSensitivity = SibionicsRegistry.automaticProbeSensitivity(context, SerialNumber, shortCode, variant, probeCode)
         sensitivityOverride = SibionicsRegistry.loadAlgorithmSensitivityOverride(context, SerialNumber)
         sensitivity = sensitivityOverride ?: automaticSensitivity
         val persistedAutoResetDays = SibionicsRegistry.loadAutoResetDays(context, SerialNumber)
@@ -563,6 +566,7 @@ class SibionicsBleManager(
                     sampleJournal?.snapshot().orEmpty(), nextIndex, variantSnapshot,
                 ) ?: return@runCatching null
                 if (!currentRebuildScope().accepts(sources, variantSnapshot)) return@runCatching null
+                if (!provenanceInputsMatch(sources)) return@runCatching null
                 buildAlgorithmRebuild(sources, selection, variantSnapshot, code, sensitivitySnapshot)
             }.onFailure {
                 Log.stack(SibionicsConstants.TAG, "startup journal recovery", it)
@@ -1433,6 +1437,11 @@ class SibionicsBleManager(
                     live = entry.isLive,
                 )
             }
+        if (startTimeMs > 0L && sessionSamples.any { it.live &&
+                abs(SibionicsSessionPolicy.impliedStartMs(it.index, it.eventMs) - startTimeMs) <= SibionicsSessionPolicy.LAST_SEEN_SLACK_MS }) {
+            provenanceLiveVerified = true
+        }
+        captureRawProvenance(sessionSamples.map { it.index }.toSet())
         flushAlgorithmCheckpointIfDirty()
         storeAndPublish(emitted)
         maybeScheduleInitialLocalRebuild()
@@ -1483,6 +1492,11 @@ class SibionicsBleManager(
                     live = isV120Current(entry, now),
                 )
             }
+        if (startTimeMs > 0L && sessionSamples.any { it.live &&
+                abs(SibionicsSessionPolicy.impliedStartMs(it.index, it.eventMs) - startTimeMs) <= SibionicsSessionPolicy.LAST_SEEN_SLACK_MS }) {
+            provenanceLiveVerified = true
+        }
+        captureRawProvenance(sessionSamples.map { it.index }.toSet())
         flushAlgorithmCheckpointIfDirty()
         storeAndPublish(emitted)
         maybeScheduleInitialLocalRebuild()
@@ -1889,6 +1903,9 @@ class SibionicsBleManager(
         delayMs: Long = ALGORITHM_REBUILD_DEBOUNCE_MS,
     ) {
         if (rebuildExecutor.isShutdown) return
+        if (reason.startsWith("calibration revision") || reason.startsWith("algorithm selection")) {
+            Applic.app?.let { SibionicsRegistry.requestHistoryRevision(it, SerialNumber) }
+        }
         rebuildGeneration++
         val effectiveDelayMs = if (lastLiveIndexSeen < 0 && phase == Phase.STREAMING) {
             delayMs.coerceAtLeast(ALGORITHM_REBUILD_BACKFILL_DEBOUNCE_MS)
@@ -1961,12 +1978,18 @@ class SibionicsBleManager(
         val sensitivitySnapshot = sensitivity
         val probeCodeSnapshot = probeCode
         val rebuildFingerprint = algorithmRebuildFingerprint(selection)
+        val provenanceSnapshot = provenanceContext()
         if (generation != rebuildGeneration) return
         val scope = currentRebuildScope()
         val sourceSamples = journal.snapshot()
         if (Applic.app?.let { SibionicsRegistry.pendingProbeQr(it, SerialNumber) != null ||
                 SibionicsRegistry.loadProbeCode(it, SerialNumber) != probeCodeSnapshot } == true) return
-        if (sourceSamples.isNotEmpty() && !scope.accepts(sourceSamples, variantSnapshot)) {
+        if (!provenanceLiveVerified && Applic.app?.let { SibionicsRegistry.probeRebuildPending(it, SerialNumber) ||
+                SibionicsRegistry.historyRevisionRequested(it, SerialNumber) } == true) {
+            rebuildAfterNextSourceSample = true
+            return // A restored clock/QR alone cannot authorize a legacy history rewrite.
+        }
+        if (sourceSamples.isNotEmpty() && (!scope.accepts(sourceSamples, variantSnapshot) || !provenanceInputsMatch(sourceSamples))) {
             historyRebuildScopeRejected = true
             UiRefreshBus.requestStatusRefresh()
             Log.w(SibionicsConstants.TAG, "history rebuild withheld: current wear/QR scope not confirmed")
@@ -1993,10 +2016,21 @@ class SibionicsBleManager(
         ) return
 
         if (scope != currentRebuildScope() || !scope.accepts(result.sourceSamples, variantSnapshot)) return
-        val timestamps = LongArray(result.readings.size) { result.readings[it].sampleMs }
-        val values = FloatArray(result.readings.size) { result.readings[it].glucoseMgdl }
-        val raws = FloatArray(result.readings.size) { result.readings[it].rawMgdl }
-        if (!HistorySyncAccess.storeSensorHistoryBatchBlocking(SerialNumber, timestamps, values, raws)) {
+        val revisionRequested = Applic.app?.let { SibionicsRegistry.wearSessionId(it, SerialNumber) == provenanceSnapshot?.driverWearId &&
+            (SibionicsRegistry.probeRebuildPending(it, SerialNumber) || SibionicsRegistry.historyRevisionRequested(it, SerialNumber)) } == true
+        val tagged = captureComputedProvenance(result.readings, revisionRequested, provenanceSnapshot, result.sourceSamples)
+        val retained = tk.glucodata.CgmProvenance.prepareHistory(Applic.app, SerialNumber, tagged.map { it.envelope() })
+        val originalsByMinute = result.readings.associateBy { it.sampleMs / 60000 }
+        val taggedByTime = tagged.associateBy { it.sampleMs }
+        val acceptedReadings = retained.map { actual ->
+            val original = originalsByMinute.getValue(actual.timestampMs / 60000)
+            original.copy(sampleMs = actual.timestampMs, glucoseMgdl = actual.valueMgdl,
+                rawMgdl = actual.rawMgdl, provenance = actual.binding, provenanceStorageId = actual.storageSensorId)
+        }
+        val preserved = result.readings.size - retained.count { it.binding?.parameterVersionId != null &&
+            taggedByTime[it.timestampMs]?.provenance?.parameterVersionId == it.binding?.parameterVersionId }
+        Applic.app?.let { SibionicsRegistry.prefs(it).edit().putInt("sibionics_provenance_retained_$SerialNumber", preserved).apply() }
+        if (retained.isNotEmpty() && !HistorySyncAccess.storeCgmReadings(SerialNumber, retained)) {
             Log.w(SibionicsConstants.TAG, "local algorithm rebuild could not replace Room history")
             return
         }
@@ -2063,10 +2097,12 @@ class SibionicsBleManager(
                 )
             }
         }
-        if (mirrorReadingsIntoNative(result.readings, scope, generation)) {
+        if (acceptedReadings.none { it.provenance?.wearId == provenanceSnapshot?.driverWearId && it.provenance?.parameterVersionId != null } ||
+            mirrorReadingsIntoNative(acceptedReadings.filter { it.provenance?.wearId == provenanceSnapshot?.driverWearId && it.provenance?.parameterVersionId != null }, scope, generation)) {
             if (generation != rebuildGeneration || scope != currentRebuildScope()) return
             val completed = Applic.app?.let {
-                SibionicsRegistry.completeProbeRebuild(it, SerialNumber, scope.startMs, probeCodeSnapshot)
+                if (provenanceSnapshot?.driverWearId == null) false
+                else SibionicsRegistry.completeProbeRebuild(it, SerialNumber, scope.startMs, probeCodeSnapshot)
             } ?: false
             if (!completed) rebuildAfterNextSourceSample = true
         } else {
@@ -2076,18 +2112,12 @@ class SibionicsBleManager(
         // A rebuild replaces the values these intervals described, so the old
         // rows go before the new ones land; a stale band outliving its value
         // would be worse than no band at all.
-        result.readings.firstOrNull()?.let { first ->
-            tk.glucodata.GlucoseUncertaintyAccess.deleteForSensorAfter(SerialNumber, first.sampleMs - 1L)
+        acceptedReadings.filter { it.provenance?.allowHistoryRewrite == true }.let { revised ->
+            revised.firstOrNull()?.let { first ->
+                tk.glucodata.GlucoseUncertaintyAccess.deleteForSensorAfter(SerialNumber, first.sampleMs - 1L)
+            }
+            storeUncertainty(revised)
         }
-        storeUncertainty(result.readings)
-        val last = result.readings.last()
-        HistorySyncAccess.storeCurrentReadingAsync(
-            last.sampleMs,
-            last.glucoseMgdl,
-            last.rawMgdl,
-            latestRateMgdlPerMin.takeIf { it.isFinite() } ?: 0f,
-            SerialNumber,
-        )
         UiRefreshBus.requestDataRefresh()
         UiRefreshBus.requestStatusRefresh()
         Log.i(
@@ -2251,12 +2281,13 @@ class SibionicsBleManager(
             catch (ex: Exception) { Log.stack(SibionicsConstants.TAG, "probe metadata archive failed; new data withheld", ex); return false }
             probeCode = if (newQr) SibionicsRegistry.loadProbeCode(ctx, SerialNumber) else null
             sensitivityOverride = null
-            automaticSensitivity = SibionicsSensitivity.sensitivityFor(shortCode, variant, probeCode)
+            automaticSensitivity = SibionicsRegistry.automaticProbeSensitivity(ctx, SerialNumber, shortCode, variant, probeCode)
             sensitivity = automaticSensitivity
             synchronized(algorithmLock) { algorithm.configure(shortCode, sensitivity, variant, algorithmSelection) }
         }
         Log.i(SibionicsConstants.TAG, "sensor index restarted; clearing exact algorithm state")
         rebuildGeneration++
+        provenanceLiveVerified = false
         historyRebuildScopeRejected = false
         synchronized(algorithmLock) { algorithm.reset() }
         lastIndex = 0
@@ -2329,8 +2360,49 @@ class SibionicsBleManager(
         return true
     }
 
-    private fun storeAndPublish(readings: List<EmittedReading>) {
-        if (readings.isEmpty()) return
+    private fun provenanceContext(): tk.glucodata.CgmAcquisitionContext? {
+        val ctx = Applic.app ?: return null
+        return SibionicsProvenance.context(ctx, SerialNumber, startTimeMs, provenanceLiveVerified,
+            variant, probeCode, sensitivity, sensitivityOverride != null, algorithmSelection,
+            runCatching { tk.glucodata.CalibrationAccess.getIntegratedCalibrationFingerprint(SerialNumber, false) }.getOrDefault(0L), shortCode)
+    }
+
+    private fun provenanceInputsMatch(sources: List<SibionicsSourceSample>): Boolean {
+        val ctx = Applic.app ?: return true
+        val wear = SibionicsRegistry.wearSessionId(ctx, SerialNumber)
+        return tk.glucodata.CgmProvenance.safely(ctx) { store ->
+            !store.hasForeignWear(SerialNumber, wear, sources.map { it.timestampMs })
+        } != false
+    }
+
+    private fun captureRawProvenance(indices: Set<Int>) {
+        val acquisition = provenanceContext() ?: return
+        tk.glucodata.CgmProvenance.safely(Applic.app) { store -> store.capture(acquisition,
+            sampleJournal?.snapshot().orEmpty().filter { it.index in indices }.map { source ->
+                tk.glucodata.CgmAcquiredSample(source.timestampMs, source.index, SibionicsProvenance.rawFingerprint(source))
+            }) }
+    }
+
+    private fun captureComputedProvenance(readings: List<EmittedReading>, rewrite: Boolean,
+        snapshot: tk.glucodata.CgmAcquisitionContext? = provenanceContext(),
+        sourceSamples: List<SibionicsSourceSample> = sampleJournal?.snapshot().orEmpty()): List<EmittedReading> {
+        val acquisition = snapshot ?: return readings
+        val sources = sourceSamples.associateBy { it.index }
+        val bindings = tk.glucodata.CgmProvenance.safely(Applic.app) { store -> store.capture(acquisition,
+            readings.map { reading ->
+                val source = sources[reading.index] ?: SibionicsSourceSample(reading.index, reading.sampleMs,
+                    reading.rawMgdl / SibionicsConstants.MGDL_PER_MMOLL, reading.temperatureC, reading.impedance, variant.ordinal)
+                tk.glucodata.CgmAcquiredSample(reading.sampleMs, reading.index, SibionicsProvenance.rawFingerprint(source),
+                    reading.glucoseMgdl, reading.rawMgdl, rewrite)
+            }) }.orEmpty()
+        return readings.map { it.copy(provenance = bindings[it.sampleMs]) }
+    }
+
+    private fun EmittedReading.envelope() = tk.glucodata.CgmComputedReading(sampleMs, glucoseMgdl, rawMgdl, binding = provenance, storageSensorId = provenanceStorageId)
+
+    private fun storeAndPublish(incoming: List<EmittedReading>) {
+        if (incoming.isEmpty()) return
+        val readings = captureComputedProvenance(incoming, false)
         val history = ArrayList<EmittedReading>()
         var live: EmittedReading? = null
         for (reading in readings.sortedBy { it.sampleMs }) {
@@ -2342,19 +2414,29 @@ class SibionicsBleManager(
         }
 
         if (history.isNotEmpty()) {
-            val timestamps = LongArray(history.size) { history[it].sampleMs }
-            val values = FloatArray(history.size) { history[it].glucoseMgdl }
-            val raws = FloatArray(history.size) { history[it].rawMgdl }
-            HistorySyncAccess.storeSensorHistoryBatchAsync(SerialNumber, timestamps, values, raws)
-            storeUncertainty(history)
+            val retained = tk.glucodata.CgmProvenance.prepareHistory(Applic.app, SerialNumber, history.map { it.envelope() })
+            val originalsByMinute = history.associateBy { it.sampleMs / 60000 }
+            val accepted = retained.map { actual ->
+                val original = originalsByMinute.getValue(actual.timestampMs / 60000)
+                original.copy(sampleMs = actual.timestampMs, glucoseMgdl = actual.valueMgdl,
+                    rawMgdl = actual.rawMgdl, provenance = actual.binding, provenanceStorageId = actual.storageSensorId)
+            }
+            HistorySyncAccess.storeCgmReadings(SerialNumber, retained, blocking = false)
+            storeUncertainty(accepted)
             // Native stream writes are minute-index-addressed and idempotent,
             // so replayed backfill batches are safe. Without this the sensor
             // never exists in the native store — invisible to the watch
             // mirror, /data stream, and phone↔phone followers.
-            mirrorReadingsIntoNative(history)
+            val currentWear = Applic.app?.let { SibionicsRegistry.wearSessionId(it, SerialNumber) }
+            mirrorReadingsIntoNative(accepted.filter { it.provenance?.wearId == currentWear && it.provenance?.parameterVersionId != null })
         }
 
-        live?.let { publishLiveReading(it) }
+        live?.let { candidate ->
+            val retained = HistorySyncAccess.prepareCgmReadings(SerialNumber, listOf(candidate.envelope()))?.singleOrNull()
+            if (retained != null && retained.timestampMs == candidate.sampleMs && retained.valueMgdl == candidate.glucoseMgdl && retained.rawMgdl == candidate.rawMgdl) {
+                publishLiveReading(candidate.copy(provenance = retained.binding, provenanceStorageId = retained.storageSensorId))
+            } else if (retained == null && candidate.sampleMs > latestReadingTimeMs) publishLiveReading(candidate)
+        }
         UiRefreshBus.requestDataRefresh()
     }
 
@@ -2473,13 +2555,8 @@ class SibionicsBleManager(
         // over its own connection, which is what lets the phone stand down after
         // a handoff instead of holding the sensor as well.
         markLocalReadingAccepted(reading.sampleMs)
-        HistorySyncAccess.storeCurrentReadingAsync(
-            reading.sampleMs,
-            reading.glucoseMgdl,
-            reading.rawMgdl,
-            latestRateMgdlPerMin.takeIf { it.isFinite() } ?: 0f,
-            SerialNumber,
-        )
+        HistorySyncAccess.storeCgmReadings(SerialNumber, listOf(reading.envelope().copy(
+            rate = latestRateMgdlPerMin.takeIf { it.isFinite() })), blocking = false)
         val displayValue = toDisplay(reading.glucoseMgdl)
         val displayRate = if (Applic.unit == 1) latestRateMgdlPerMin / SibionicsConstants.MGDL_PER_MMOLL else latestRateMgdlPerMin
         markLocalReadingAccepted(reading.sampleMs)
@@ -2821,7 +2898,7 @@ class SibionicsBleManager(
                 code = probeCode,
                 configuredSensitivity = algorithm.configuredProbeSensitivity(),
                 manualOverride = sensitivityOverride != null,
-                legacyShortCode = SibionicsSensitivity.tryDecode(shortCode) != null,
+                legacyShortCode = !SibionicsRegistry.legacyProbeCalibrationInvalidated(ctx, SerialNumber) && SibionicsSensitivity.tryDecode(shortCode) != null,
                 algorithm = "${if (variant.usesV116AAlgorithm) "V116A" else "V115G"} · ${algorithmSelection.name}",
                 continuous = algorithm.hasExactContinuation(lastIndex),
                 sampleIndex = observation?.sensorAgeMinutes,
@@ -2834,12 +2911,13 @@ class SibionicsBleManager(
                     (lastIndex > 1 && !matches),
                 historyConfigurationMatches = matches,
                 historyScopeConfirmed = !historyRebuildScopeRejected,
+                retainedLegacyHistoryCount = SibionicsRegistry.prefs(ctx).getInt("sibionics_provenance_retained_$SerialNumber", 0),
             )
         }
         return SibionicsProbeStatusText.format(
             if (startTimeMs > 0L) saved.copy(startTimeMs = startTimeMs) else saved,
             runtime, showCode = showProbeCode,
-        )
+        ) + "\n" + tk.glucodata.CgmProvenance.describe(ctx, SerialNumber, latestReadingTimeMs)
     }
 
     override fun getAutomaticAlgorithmSensitivity(): Float = automaticSensitivity

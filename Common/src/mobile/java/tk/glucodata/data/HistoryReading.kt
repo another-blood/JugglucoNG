@@ -32,6 +32,12 @@ data class HistoryReading(
     val source: String = GlucoseReadingSource.SENSOR,
     /** First time this logical row reached Room; preserved across overlap rewrites. */
     val firstStoredAt: Long = System.currentTimeMillis(),
+    /** Explicit acquisition references. Null means unknown, never "use current probe". */
+    val cgmDeviceId: String? = null,
+    val wearSessionId: String? = null,
+    val probeQrId: String? = null,
+    val parameterVersionId: String? = null,
+    val cgmSampleId: String? = null,
 )
 
 /** A reading's identity without its values — what the timestamp index is built from. */

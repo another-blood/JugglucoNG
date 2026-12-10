@@ -21,6 +21,50 @@ class HealthConnectSourcesTest {
     private fun record(alias: String, time: Long) = BloodGlucoseRecord(Instant.ofEpochMilli(time), null,
         Metadata.unknownRecordingMethod("juggluco-ng:glucose:$alias:${time / 1000}", 1), BloodGlucose.milligramsPerDeciliter(200.0), 1, 0, 0)
 
+    @Test fun reusableCgmIndexUsesStoredSampleBindingsAndNeverTodaysWearClock() {
+        val serial = "ANY:AABBCCDDEEFF"
+        val record = record(serial, 110_000)
+        val stored = tk.glucodata.data.HistoryReading(timestamp = 110_000, sensorSerial = serial,
+            value = 200f, rawValue = 190f, rate = null, cgmDeviceId = "device-a", wearSessionId = "actual-wear-a",
+            parameterVersionId = "version-a", cgmSampleId = "sample-a")
+        val store = HealthConnectSources(context) { _, rows -> HealthConnectSources.explicitWearBindings(rows, listOf(stored)) }
+        val source = store.register(serial, manufacturer = "Yuwell", model = "CT4")
+        store.observeWear(source, 100_000, "legacy-time-candidate")
+        store.index(source, listOf(record), true)
+        assertEquals("actual-wear-a", store.lookup(record.metadata.clientRecordId!!)!!.wearId)
+        assertEquals("explicit_sample", store.lookup(record.metadata.clientRecordId!!)!!.wearBasis)
+        store.observeWear(source, 105_000, "newer-time-candidate")
+        store.index(source, listOf(record), false)
+        assertEquals("actual-wear-a", store.lookup(record.metadata.clientRecordId!!)!!.wearId)
+        assertEquals(110_000L, store.lookup(record.metadata.clientRecordId!!)!!.epochMs)
+        assertTrue(HealthConnectSources.explicitWearBindings(listOf(record), listOf(stored.copy(wearSessionId = null))).isEmpty())
+        assertTrue(HealthConnectSources.explicitWearBindings(listOf(record), listOf(stored.copy(value = 201f))).isEmpty())
+        assertTrue(HealthConnectSources.explicitWearBindings(listOf(record), listOf(stored, stored.copy(sensorSerial = "old-alias"))).isEmpty())
+        store.close()
+    }
+
+    @Test fun v1SourceIndexMigrationRetainsLegacyIdsEpochsAndCandidateMetadataButDoesNotClaimProbeOwnership() {
+        val file = context.getDatabasePath("health-connect-sources.db"); file.parentFile!!.mkdirs()
+        android.database.sqlite.SQLiteDatabase.openOrCreateDatabase(file, null).use { db ->
+            db.execSQL("CREATE TABLE sources(serial TEXT PRIMARY KEY, uid TEXT NOT NULL UNIQUE, manufacturer TEXT, model TEXT, published TEXT)")
+            db.execSQL("CREATE TABLE aliases(alias TEXT PRIMARY KEY, serial TEXT NOT NULL)")
+            db.execSQL("CREATE TABLE wears(id TEXT PRIMARY KEY, serial TEXT NOT NULL, start_ms INTEGER NOT NULL)")
+            db.execSQL("CREATE TABLE records(record_id TEXT PRIMARY KEY, serial TEXT NOT NULL, wear_id TEXT, epoch_ms INTEGER NOT NULL, uploaded INTEGER NOT NULL DEFAULT 0, health_id TEXT)")
+            db.execSQL("INSERT INTO sources VALUES('tx','original-source-id','Sibionics','GS1-P2',NULL)")
+            db.execSQL("INSERT INTO aliases VALUES('tx','tx')")
+            db.execSQL("INSERT INTO wears VALUES('candidate-wear','tx',100000)")
+            db.execSQL("INSERT INTO records VALUES('original-record-id','tx','candidate-wear',110321,1,'original-health-id')")
+            db.version = 1
+        }
+        HealthConnectSources(context).use { store ->
+            val original = store.lookup("original-health-id")!!
+            assertEquals("original-record-id", original.recordId); assertEquals("original-source-id", original.source.uid)
+            assertEquals(110_321L, original.epochMs); assertTrue(original.uploaded); assertNull(original.wearId)
+            assertEquals("candidate-wear", store.wearAt("tx", 110_321L))
+            assertEquals("legacy_time_index", original.wearBasis)
+        }
+    }
+
     @Test fun orderReconnectAndMainSelectionCannotChangeSourceIds() {
         var store = HealthConnectSources(context)
         val a = store.register("tx-a", manufacturer = "Yuwell", model = "CT4")
@@ -111,7 +155,7 @@ class HealthConnectSourcesTest {
         assertEquals(source, store.find("health-uuid-1"))
         store.close()
     }
-    @Test fun anytimeRolloverWithNoNewAnchorKeepsOldHistoryInArchivedWear() {
+    @Test fun archivedAnytimeClockAloneDoesNotAssignAnUnboundLegacyRecordToAProbe() {
         val id = "ANY:source-archive-test"
         val prefs = context.getSharedPreferences("tk.glucodata_preferences", 0)
         prefs.edit().clear().commit()
@@ -127,7 +171,9 @@ class HealthConnectSourcesTest {
         assertNotEquals(fresh, store.wearAt(id, 110_000L))
         val record = record(id, 110_000L)
         store.index(source, listOf(record), false)
-        assertEquals(old, store.lookup(record.metadata.clientRecordId!!)!!.wearId)
+        assertNull(store.lookup(record.metadata.clientRecordId!!)!!.wearId)
+        assertEquals("unknown", store.lookup(record.metadata.clientRecordId!!)!!.wearBasis)
+        assertEquals(110_000L, store.lookup(record.metadata.clientRecordId!!)!!.epochMs)
         assertEquals(0L, tk.glucodata.drivers.anytime.AnytimeRegistry.loadTimelineStartAt(context, id))
         store.close()
     }

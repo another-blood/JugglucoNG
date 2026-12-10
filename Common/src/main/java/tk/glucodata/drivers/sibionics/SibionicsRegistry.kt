@@ -250,18 +250,38 @@ object SibionicsRegistry {
             bleName = bleName,
             legacyNativeName = existing?.legacyNativeName.orEmpty(),
         )
+        if (existing != null && existing.sensorId != sensorId) {
+            // Learning a packaging identity does not by itself create a new wear.
+            // Keep the original journal path and resumable wear metadata under both names.
+            val p = prefs(context)
+            val edit = p.edit()
+            val prefixes = listOf(PREF_START_TIME_PREFIX, PREF_LAST_INDEX_PREFIX, PREF_ALGORITHM_STATE_PREFIX,
+                PREF_LAST_READING_TIME_PREFIX, PREF_LAST_GLUCOSE_MGDL_PREFIX, PREF_LAST_RAW_MGDL_PREFIX,
+                PREF_ALGORITHM_SELECTION_PREFIX, PREF_ALGORITHM_SENSITIVITY_PREFIX, PREF_LOCAL_REBUILD_FINGERPRINT_PREFIX,
+                PREF_PROBE_CODE_PREFIX, "sibionics_probe_qr_at_", "sibionics_wear_id_", "sibionics_history_revision_", "sibionics_probe_rebuild_pending_",
+                "sibionics_pending_probe_code_", "sibionics_pending_probe_at_", "sibionics_pending_probe_start_", "sibionics_probe_legacy_invalid_")
+            for (prefix in prefixes) if (!p.contains(prefix + sensorId)) when (val value = p.all[prefix + existing.sensorId]) {
+                is String -> edit.putString(prefix + sensorId, value)
+                is Long -> edit.putLong(prefix + sensorId, value)
+                is Int -> edit.putInt(prefix + sensorId, value)
+                is Float -> edit.putFloat(prefix + sensorId, value)
+                is Boolean -> edit.putBoolean(prefix + sensorId, value)
+            }
+            edit.putString("sibionics_journal_key_$sensorId", p.getString("sibionics_journal_key_${existing.sensorId}", existing.sensorId))
+            edit.apply()
+        }
         if (idx >= 0) records[idx] = record else records.add(record)
         writeRecords(context, records)
         saveVariant(context, sensorId, lockedVariant)
         saveShortCode(context, sensorId, shortCode)
         if (identity.probeCode.isNotEmpty()) {
-            val oldProbe = previousProbe ?: loadProbeCode(context, sensorId)
-            val edit = prefs(context).edit().putString(PREF_PROBE_CODE_PREFIX + sensorId, identity.probeCode)
-            if (!oldProbe.isNullOrBlank() && oldProbe != identity.probeCode) {
-                edit.putBoolean("sibionics_probe_changed_$sensorId", true)
-                    .putString("sibionics_previous_probe_$sensorId", oldProbe)
+            if (existing != null) {
+                // Another barcode is a parameter/identity observation, not proof of
+                // a physical restart. The existing fresh-live adoption path decides its wear.
+                stageCurrentProbeQr(context, sensorId, rawInput.orEmpty())
+            } else {
+                check(prefs(context).edit().putString(PREF_PROBE_CODE_PREFIX + sensorId, identity.probeCode).commit())
             }
-            check(edit.commit())
         } else if (lockedVariant != SibionicsConstants.Variant.SIBIONICS2) {
             prefs(context).edit().remove(PREF_PROBE_CODE_PREFIX + sensorId).apply()
         }
@@ -591,9 +611,39 @@ object SibionicsRegistry {
         }.commit()
 
     private fun currentProbeStorageId(context: Context, id: String) = findRecord(context, id)?.sensorId ?: id
+
+    @Synchronized
+    internal fun journalStorageKey(context: Context, id: String): String {
+        val canonical = currentProbeStorageId(context, id)
+        val p = prefs(context)
+        return p.getString("sibionics_journal_key_$canonical", null)
+            ?: p.getString("sibionics_journal_key_$id", null)
+            ?: id.also { key -> check(p.edit().putString("sibionics_journal_key_$canonical", key)
+                .putString("sibionics_journal_key_$id", key).commit()) }
+    }
+
+    @Synchronized
+    internal fun wearSessionId(context: Context, id: String): String {
+        val canonical = currentProbeStorageId(context, id)
+        val p = prefs(context)
+        return p.getString("sibionics_wear_id_$canonical", null)
+            ?: p.getString("sibionics_wear_id_$id", null)
+            ?: java.util.UUID.randomUUID().toString().also { wear ->
+                check(p.edit().putString("sibionics_wear_id_$canonical", wear).putString("sibionics_wear_id_$id", wear).commit())
+            }
+    }
     internal fun probeChanged(context: Context, id: String): Boolean =
         prefs(context).getBoolean("sibionics_probe_changed_$id", false) ||
             prefs(context).getBoolean("sibionics_probe_changed_${currentProbeStorageId(context, id)}", false)
+    internal fun legacyProbeCalibrationInvalidated(context: Context, id: String): Boolean =
+        prefs(context).getBoolean("sibionics_probe_legacy_invalid_$id", false) ||
+            prefs(context).getBoolean("sibionics_probe_legacy_invalid_${currentProbeStorageId(context, id)}", false)
+
+    internal fun automaticProbeSensitivity(context: Context, id: String, shortCode: String,
+        variant: SibionicsConstants.Variant, probe: String?): Float = SibionicsSensitivity.sensitivityFor(
+            if (variant == SibionicsConstants.Variant.SIBIONICS2 && probe == null && legacyProbeCalibrationInvalidated(context, id)) variant.fallbackShortCode else shortCode,
+            variant, probe)
+
     internal fun maintenanceResetAt(context: Context, id: String): Long =
         maxOf(prefs(context).getLong("sibionics_maintenance_reset_at_$id", 0L),
             prefs(context).getLong("sibionics_maintenance_reset_at_${currentProbeStorageId(context, id)}", 0L))
@@ -606,7 +656,8 @@ object SibionicsRegistry {
     internal fun archiveProbe(context: Context, id: String, clearProbe: Boolean) {
         val p = prefs(context)
         val e = p.edit()
-        val wear = java.util.UUID.randomUUID().toString()
+        val wear = wearSessionId(context, id)
+        val nextWear = java.util.UUID.randomUUID().toString()
         val ids = setOf(id, currentProbeStorageId(context, id))
         for ((k, v) in p.all) if (k.startsWith("sibionics_") && !k.startsWith("sibionics_archive_") && ids.any { k.endsWith("_$it") }) {
             val dest = "sibionics_archive_${wear}_$k"
@@ -619,6 +670,8 @@ object SibionicsRegistry {
             }
         }
         for (storageId in ids) {
+            e.putString("sibionics_wear_id_$storageId", nextWear)
+            e.putBoolean("sibionics_probe_legacy_invalid_$storageId", clearProbe)
             if (clearProbe) {
                 e.remove(PREF_PROBE_CODE_PREFIX + storageId)
                 // A manual override belongs to the old physical probe as well.
@@ -631,7 +684,7 @@ object SibionicsRegistry {
                 .remove("sibionics_probe_qr_at_$storageId")
                 .remove(PREF_LAST_READING_TIME_PREFIX + storageId).remove(PREF_LAST_GLUCOSE_MGDL_PREFIX + storageId).remove(PREF_LAST_RAW_MGDL_PREFIX + storageId)
                 .remove("sibionics_previous_probe_$storageId")
-            e.remove("sibionics_probe_rebuild_pending_$storageId")
+            e.remove("sibionics_probe_rebuild_pending_$storageId").remove("sibionics_history_revision_$storageId")
             e.remove("sibionics_probe_changed_$storageId").remove("sibionics_maintenance_reset_at_$storageId")
                 .putBoolean("sibionics_new_probe_clock_$storageId", true)
         }
@@ -926,8 +979,9 @@ object SibionicsRegistry {
     /** Explicitly binds parameters to this wear, without replacing transmitter identity. */
     @Synchronized
     internal fun persistCurrentProbeQr(context: Context, sensorId: String, raw: String,
-        at: Long = System.currentTimeMillis(), aliases: Set<String> = emptySet()): Boolean {
-        val parsed = decodeProbeQr(raw) ?: return false
+        at: Long = System.currentTimeMillis(), aliases: Set<String> = emptySet(), validatedStoredCode: Boolean = false): Boolean {
+        val parsed = decodeProbeQr(raw) ?: if (validatedStoredCode) SibionicsProbeCalibration.sensitivity(raw)?.let { ProbeQr(raw, it) } else null
+        if (parsed == null) return false
         val record = findRecord(context, sensorId) ?: return false
         if (record.variant != SibionicsConstants.Variant.SIBIONICS2 || probeChanged(context, sensorId)) return false
         val id = record.sensorId
@@ -941,10 +995,11 @@ object SibionicsRegistry {
         }
         val storageIds = (aliases + sensorId + id + record.legacyNativeName).filter { it.isNotBlank() }
         val override = storageIds.firstNotNullOfOrNull { loadAlgorithmSensitivityOverride(context, it) }
-        val oldSensitivity = override ?: SibionicsSensitivity.sensitivityFor(record.shortCode, record.variant, old)
+        val oldSensitivity = override ?: automaticProbeSensitivity(context, sensorId, record.shortCode, record.variant, old)
         val newSensitivity = override ?: parsed.sensitivity
         val edit = p.edit().putString(PREF_PROBE_CODE_PREFIX + id, parsed.code)
             .putLong("sibionics_probe_qr_at_$id", at)
+        storageIds.forEach { edit.remove("sibionics_probe_legacy_invalid_$it") }
         if (!old.isNullOrBlank()) {
             val revision = java.util.UUID.randomUUID().toString()
             edit.putString("sibionics_probe_qr_revision_${revision}_$id", old)
@@ -959,6 +1014,14 @@ object SibionicsRegistry {
         return edit.commit()
     }
 
+    internal fun requestHistoryRevision(context: Context, id: String) {
+        val canonical = currentProbeStorageId(context, id)
+        check(prefs(context).edit().putString("sibionics_history_revision_$canonical", wearSessionId(context, id)).commit())
+    }
+
+    internal fun historyRevisionRequested(context: Context, id: String): Boolean =
+        prefs(context).getString("sibionics_history_revision_${currentProbeStorageId(context, id)}", null) == wearSessionId(context, id)
+
     internal fun probeRebuildPending(context: Context, sensorId: String): Boolean =
         prefs(context).getBoolean("sibionics_probe_rebuild_pending_$sensorId", false) ||
             prefs(context).getBoolean("sibionics_probe_rebuild_pending_${currentProbeStorageId(context, sensorId)}", false)
@@ -971,7 +1034,7 @@ object SibionicsRegistry {
         val record = findRecord(context, sensorId)
         val ids = setOfNotNull(sensorId, record?.sensorId, record?.legacyNativeName, record?.displayName)
         val edit = prefs(context).edit()
-        ids.forEach { edit.remove("sibionics_probe_rebuild_pending_$it") }
+        ids.forEach { edit.remove("sibionics_probe_rebuild_pending_$it").remove("sibionics_history_revision_$it") }
         return edit.commit()
     }
 
@@ -1023,7 +1086,7 @@ object SibionicsRegistry {
             observedStartMs + SibionicsSessionPolicy.LAST_SEEN_SLACK_MS < pending.expectedStartMs) return false
         val known = currentProbeStartMs(context, sensorId)
         if (known > 0L && kotlin.math.abs(observedStartMs - known) > SibionicsSessionPolicy.LAST_SEEN_SLACK_MS) return false
-        if (!persistCurrentProbeQr(context, sensorId, pending.code, pending.confirmedAtMs, aliases)) return false
+        if (!persistCurrentProbeQr(context, sensorId, pending.code, pending.confirmedAtMs, aliases, validatedStoredCode = true)) return false
         return clearPendingProbeQr(context, sensorId)
     }
 

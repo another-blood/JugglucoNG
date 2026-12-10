@@ -497,6 +497,26 @@ class HistoryRepository internal constructor(private val database: HistoryDataba
             }
         }
 
+        /** Values and parameter references were frozen on the driver's handler. */
+        fun storeCgmReadings(sensorSerial: String, samples: List<tk.glucodata.CgmComputedReading>, blocking: Boolean): Boolean {
+            val serial = SensorIdentity.resolveRoomStorageSensorId(sensorSerial) ?: sensorSerial
+            val rows = samples.map { CgmHistoryProvenance.row(serial, it) }
+            val authorized = samples.mapNotNull { it.binding?.takeIf { b -> b.allowHistoryRewrite }?.sampleId }.toSet()
+            val write: suspend () -> Boolean = {
+                val repository = HistoryRepository()
+                rows.groupBy { it.sensorSerial }.all { (storageId, values) ->
+                    val stored = repository.storeReadingsReplacingSensorBuckets(storageId, values, SENSOR_MINUTE_BUCKET_MS, authorized)
+                    if (stored && authorized.isNotEmpty()) repository.voidRecordsRewrittenByDriver(sensorSerial, storageId,
+                        values.filter { it.cgmSampleId in authorized })
+                    stored
+                }
+            }
+            return if (blocking) kotlinx.coroutines.runBlocking { write() } else {
+                kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch { write() }
+                true
+            }
+        }
+
         @JvmStatic
         fun storeHistoryBatchAsync(
             sensorSerial: String,
@@ -676,7 +696,9 @@ class HistoryRepository internal constructor(private val database: HistoryDataba
                         sensorSerial = serial,
                         startTimeInclusive = bucketStart,
                         endTimeExclusive = bucketStart + SENSOR_MINUTE_BUCKET_MS,
-                    ).firstOrNull { it.timestamp == timestamp }
+                    )
+                    if (CgmHistoryProvenance.managed(serial) && existing.any { it.timestamp != timestamp }) return@withTransaction
+                    val exactExisting = existing.firstOrNull { it.timestamp == timestamp }
                     deleteSensorRowsInBucketRanges(
                         sensorSerial = serial,
                         bucketDurationMs = SENSOR_MINUTE_BUCKET_MS,
@@ -688,13 +710,13 @@ class HistoryRepository internal constructor(private val database: HistoryDataba
                         )
                     )
                     dao.insert(
-                        reading.copy(
-                            source = HistorySourceProvenance.stableSource(existing?.source, reading.source),
+                        CgmHistoryProvenance.resolve(exactExisting, reading.copy(
+                            source = HistorySourceProvenance.stableSource(exactExisting?.source, reading.source),
                             firstStoredAt = HistorySourceProvenance.stableFirstStoredAt(
-                                existing?.firstStoredAt,
+                                exactExisting?.firstStoredAt,
                                 reading.firstStoredAt,
                             ),
-                        )
+                        ))
                     )
                 }
             } catch (e: Exception) {
@@ -742,13 +764,13 @@ class HistoryRepository internal constructor(private val database: HistoryDataba
                     }
                     val readingsWithStableProvenance = filteredReadings.map { incoming ->
                         val existing = existingByKey[incoming.sensorSerial to incoming.timestamp]
-                        incoming.copy(
+                        CgmHistoryProvenance.resolve(existing, incoming.copy(
                             source = HistorySourceProvenance.stableSource(existing?.source, incoming.source),
                             firstStoredAt = HistorySourceProvenance.stableFirstStoredAt(
                                 existing?.firstStoredAt,
                                 incoming.firstStoredAt,
                             ),
-                        )
+                        ))
                     }
                     dao.insertAll(readingsWithStableProvenance)
                 }
@@ -763,6 +785,28 @@ class HistoryRepository internal constructor(private val database: HistoryDataba
         }
     }
 
+    /** Return the actual retained values before either Room or the native/HC mirror is written. */
+    suspend fun prepareCgmReadings(sensorSerial: String, samples: List<tk.glucodata.CgmComputedReading>): List<tk.glucodata.CgmComputedReading> {
+        if (samples.isEmpty()) return emptyList()
+        val serial = SensorIdentity.resolveRoomStorageSensorId(sensorSerial) ?: sensorSerial
+        val start = samples.minOf { it.timestampMs } / SENSOR_MINUTE_BUCKET_MS * SENSOR_MINUTE_BUCKET_MS
+        val end = (samples.maxOf { it.timestampMs } / SENSOR_MINUTE_BUCKET_MS + 1) * SENSOR_MINUTE_BUCKET_MS
+        return database.withTransaction {
+            val ids = resolveQuerySensorSerials(sensorSerial).ifEmpty { listOf(serial) }
+            val buckets = ids.flatMap { dao.getSensorReadingsInTimeRange(it, start, end) }.distinctBy { it.id }
+                .groupBy { it.timestamp / SENSOR_MINUTE_BUCKET_MS }
+            samples.mapNotNull { sample ->
+                val incoming = CgmHistoryProvenance.row(serial, sample)
+                val bucket = buckets[sample.timestampMs / SENSOR_MINUTE_BUCKET_MS].orEmpty()
+                if (bucket.size > 1) return@mapNotNull null // Ambiguous historical aliases stay untouched.
+                val existing = bucket.firstOrNull { it.timestamp == sample.timestampMs }
+                val actual = if (existing == null && bucket.isNotEmpty()) bucket.first()
+                    else CgmHistoryProvenance.merge(existing, incoming, sample.binding?.allowHistoryRewrite == true, true)
+                CgmHistoryProvenance.envelope(actual, sample)
+            }.distinctBy { it.timestampMs }
+        }
+    }
+
     /**
      * Some history imports provide a canonical timestamp for a coarse sensor bucket
      * after an earlier provisional row was already stored for that same bucket.
@@ -772,6 +816,7 @@ class HistoryRepository internal constructor(private val database: HistoryDataba
         sensorSerial: String,
         readings: List<HistoryReading>,
         bucketDurationMs: Long,
+        authorizedCgmRevisions: Set<String> = emptySet(),
     ): Boolean {
         if (sensorSerial.isBlank() || readings.isEmpty()) return false
 
@@ -809,9 +854,17 @@ class HistoryRepository internal constructor(private val database: HistoryDataba
                             endTimeExclusive = endTimeExclusive,
                         ).forEach { existing -> existingProvenance[existing.timestamp] = existing }
                     }
-                    val readingsWithStableSources = collapsedReadings.map { incoming ->
+                    val managed = CgmHistoryProvenance.managed(sensorSerial)
+                    val safeReadings = collapsedReadings.filter { incoming ->
+                        !managed || existingProvenance.values.none {
+                            it.timestamp / bucketDurationMs == incoming.timestamp / bucketDurationMs && it.timestamp != incoming.timestamp
+                        }
+                    }
+                    val safePlan = HistoryBucketReplacement.planForCollapsedReadings(safeReadings, bucketDurationMs)
+                        ?: return@withTransaction
+                    val readingsWithStableSources = safeReadings.map { incoming ->
                         val existing = existingProvenance[incoming.timestamp]
-                        incoming.copy(
+                        CgmHistoryProvenance.resolve(existing, incoming.copy(
                             source = HistorySourceProvenance.stableSource(
                                 existing?.source,
                                 incoming.source,
@@ -820,12 +873,12 @@ class HistoryRepository internal constructor(private val database: HistoryDataba
                                 existing?.firstStoredAt,
                                 incoming.firstStoredAt,
                             ),
-                        )
+                        ), rewriteAuthorized = incoming.cgmSampleId in authorizedCgmRevisions)
                     }
                     deleteSensorRowsInBucketRanges(
                         sensorSerial = sensorSerial,
                         bucketDurationMs = bucketDurationMs,
-                        bucketRanges = plan.bucketRanges
+                        bucketRanges = safePlan.bucketRanges
                     )
                     dao.insertAll(readingsWithStableSources)
                 }

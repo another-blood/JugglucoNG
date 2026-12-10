@@ -8,6 +8,9 @@ package tk.glucodata
  * nothing and [HistoryRepositoryAccess] then behaves as the old absent class did.
  */
 interface HistoryRepositoryBridge {
+    fun storeCgmReadings(sensorSerial: String, readings: List<CgmComputedReading>, blocking: Boolean): Boolean = false
+    fun prepareCgmReadings(sensorSerial: String, readings: List<CgmComputedReading>): List<CgmComputedReading>? = null
+
     fun resetBackfillFlag()
 
     fun storeAidexReadingAsync(timestamp: Long, valueMmol: Float, source: Int)

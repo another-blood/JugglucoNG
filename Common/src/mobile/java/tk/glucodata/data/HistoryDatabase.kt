@@ -68,7 +68,7 @@ import tk.glucodata.data.journal.JournalPendingDeleteEntity
  * A version bump also needs its exported schema JSON committed — the CI schema
  * check in H1 catches that.
  */
-internal const val HISTORY_DATABASE_VERSION = 32
+internal const val HISTORY_DATABASE_VERSION = 33
 
 @Database(
     entities = [
@@ -780,6 +780,18 @@ abstract class HistoryDatabase : RoomDatabase() {
          * The real migration chain, in order. The migration tests (plan task H3)
          * run these exact objects; the builder below uses the same list.
          */
+        /** Identity references only: existing epochs, values, IDs and display rows stay untouched. */
+        private val MIGRATION_32_33 = object : Migration(32, 33) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                val columns = db.query("PRAGMA table_info(history_readings)").use { cursor -> buildSet {
+                    while (cursor.moveToNext()) add(cursor.getString(cursor.getColumnIndexOrThrow("name")))
+                } }
+                for (column in listOf("cgmDeviceId", "wearSessionId", "probeQrId", "parameterVersionId", "cgmSampleId")) {
+                    if (column !in columns) db.execSQL("ALTER TABLE history_readings ADD COLUMN $column TEXT")
+                }
+            }
+        }
+
         internal val ALL_MIGRATIONS: Array<Migration> = arrayOf(
             MIGRATION_2_3,
             MIGRATION_3_4,
@@ -810,7 +822,8 @@ abstract class HistoryDatabase : RoomDatabase() {
             bridgeCloneToV30(28),
             bridgeCloneToV30(29),
             MIGRATION_30_31,
-            MIGRATION_31_32
+            MIGRATION_31_32,
+            MIGRATION_32_33
         )
 
         fun getInstance(context: Context): HistoryDatabase =

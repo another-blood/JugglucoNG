@@ -158,3 +158,85 @@ gallery picker behaviour and BLE continuation on the user's phone still need
 device validation. No unbind, physical reset/end-wear command, UTC shift or
 glucose-history migration is introduced. Editing an ended wear's QR is not
 provided by the current-probe action.
+
+## Explicit acquisition identity — 2026-12-10
+
+The shared `CgmProvenanceStore` now separates devices, physical wear sessions,
+observed QR inputs, immutable parameter configurations and raw sample identities.
+SQLite foreign keys check device/wear and wear/parameter associations; triggers
+make QR/configuration versions and original sample epochs immutable. The catalog
+also runs on Wear, which has no Room. Room v33 adds nullable references to this
+catalog; application checks protect those cross-database references.
+
+Both Anytime and Sibionics capture evidence after their existing manufacturer
+session checks. They retain separate lifecycle policies. A QR change alone does
+not establish a physical restart. Sibionics setup now uses the same pending-QR /
+fresh-live adoption path as its current-probe editor. Learning a packaging-derived
+canonical name preserves the known wear UUID, clock and original journal key;
+ordinary reconnects and app restarts keep using that same journal. A confirmed
+physical restart archives the old inputs and rotates the wear UUID.
+
+Sibionics also invalidates calibration encoded in an old printed short code on
+physical replacement. Clearing only the full `probeCode` was insufficient for
+P2 labels whose retained short code decodes a sensitivity. Pairing/storage identity
+is retained; the new wear uses the variant's explicit fallback until a valid new
+probe code is adopted. Manual overrides remain per-wear. A validated GS1 printed
+probe serial can pass the internal adoption path without relaxing public rejection
+of bare transmitter connection serials.
+
+Computed writes carry an immutable envelope containing sample/device/wear/QR /
+parameter references. Async Room writes do not query whichever QR happens to be
+current when the coroutine runs. Rebuilds check both the manufacturer's time/index
+boundary and any explicit foreign-wear sample evidence before installing a live
+calculator. The catalog keeps earlier calculation revisions when an authorized
+same-wear recompute changes a value/version.
+
+Unknown legacy Room records are not retroactively classified from today's QR,
+current coefficients, current native shell clock, or nearest wear-start lookup.
+Samples received before a live session can be confirmed likewise remain unknown
+unless an explicitly confirmed current-wear replay supplies sufficient evidence.
+This deliberately does not promise to reconstruct missing historical calibration
+versions. A physical packaging match still requires user confirmation: BLE proves
+the session's time/index origin, not a label's ownership.
+
+### Existing aligned history
+
+The 32→33 migration adds five nullable text columns only. It does not re-anchor,
+round, recalibrate, retag, delete or reinsert glucose/display/journal rows. All
+committed earlier schemas, including the divergent Clone test builds, have an
+additive migration path; existing compatibility columns are guarded before ALTER.
+
+The write reconciliation retains original source aliases, row IDs, first arrival,
+epochs and values for unbound legacy rows and unapproved duplicate/overlap writes.
+An ambiguous alias or a different timestamp within an occupied CGM minute does
+not authorize moving an aligned record. A confirmed same-wear QR/history revision
+can replace values at the exact existing epoch while retaining identity. Display
+invalidation remains restricted to the existing explicit revision behavior.
+Native mirroring uses the reconciled readings; unknown or foreign-wear historical
+calculations are not written into the current native stream. On Wear, proven empty
+native slots can be filled, while existing slots require explicit revision at their
+original second. No physical reset, unbind or fixed UTC offset is introduced.
+
+### Health Connect and export
+
+The local HC source index upgrades additively to v2. Old source/client/health IDs,
+epochs and candidate wear metadata remain stored. Legacy time-only associations
+for reusable CGMs are presented as unknown; new associations use the explicitly
+bound stored sample, including a value match. Source UID and device labels retain
+their existing meanings. No remote HC record is moved or recreated by migration.
+
+Health export manifest v0.5.0 adds separate referenced-device, wear, QR, parameter
+and sample JSONL catalogs. Each glucose row uses its saved references. No current
+driver configuration is substituted for an old row. The per-record schema remains
+v0.1.0 with optional source references. QR catalogs omit full contents and Bluetooth
+addresses; configuration snapshots distinguish actual coefficients, default/manual
+inputs and unconfirmed QR ownership. Imported references with no local catalog
+remain unresolved/unknown. Catalog scope is the selected exported glucose records,
+not all protocol telemetry.
+
+Regression coverage includes both drivers' replacement/first binding and restart
+flows, old printed-code leakage, same-value/different-version async writes, mixed
+wear rejection, source-index migration, native precision, immutable SQL constraints,
+exact-epoch Room reconciliation, default QR absence, export referential integrity
+and unchanged legacy values. These remain offline validations until tested with
+the user's phone, two live sensors and Watch8.

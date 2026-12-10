@@ -269,6 +269,12 @@ object HistorySyncAccess {
     @JvmStatic
     fun resetBackfillFlag() = HistoryRepositoryAccess.resetBackfillFlag()
 
+    fun storeCgmReadings(serial: String, readings: List<CgmComputedReading>, blocking: Boolean = true): Boolean =
+        HistoryRepositoryAccess.storeCgmReadings(serial, readings, blocking)
+
+    fun prepareCgmReadings(serial: String, readings: List<CgmComputedReading>): List<CgmComputedReading>? =
+        HistoryRepositoryAccess.prepareCgmReadings(serial, readings)
+
     @JvmStatic
     fun storeAidexReadingAsync(timestamp: Long, valueMmol: Float) {
         HistoryRepositoryAccess.storeAidexReadingAsync(timestamp, valueMmol, 4)

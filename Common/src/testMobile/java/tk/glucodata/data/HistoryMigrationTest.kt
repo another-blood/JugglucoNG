@@ -51,6 +51,39 @@ class HistoryMigrationTest {
      * migration with no JSON, fails here rather than in a release.
      */
     @Test
+    fun v32IdentityMigrationPreservesAlignedEpochsValuesIdsDisplayAndJournalAndLeavesOwnershipUnknown() {
+        val name = "history-aligned-provenance-v32.db"
+        val snapshots = linkedMapOf<String, List<List<String?>>>()
+        fun snapshot(db: androidx.sqlite.db.SupportSQLiteDatabase, table: String): List<List<String?>> =
+            db.query("SELECT * FROM $table ORDER BY 1").use { cursor -> buildList {
+                while (cursor.moveToNext()) add((0 until cursor.columnCount).map { if (cursor.isNull(it)) null else cursor.getString(it) })
+            } }
+        helper.createDatabase(name, 32).use { db ->
+            val base = 1_791_509_400_005L
+            for (n in 0 until 120) {
+                val serial = if (n % 2 == 0) "ANY:existing-transmitter" else "SIBI:existing-transmitter"
+                db.execSQL("INSERT INTO history_readings(id,timestamp,sensorSerial,value,rawValue,rate,source,firstStoredAt) VALUES(?,?,?,?,?,?,?,?)",
+                    arrayOf<Any>(n + 501, base + n * 60_000L, serial, 123.456789, 98.7654321, -0.1234567, "sensor", base + 999))
+            }
+            db.execSQL("INSERT INTO reading_display(timestamp,sensorSerial,displayMgdl,viewMode,calibrationFingerprint,recordedAt) VALUES(?,?,?,?,?,?)",
+                arrayOf<Any>(base / 60000 * 60000, "ANY:existing-transmitter", 118.234567, 0, 42, base + 100))
+            for (table in listOf("history_readings", "reading_display", "reading_uncertainty", "journal_entries", "journal_insulin_presets", "history_deleted_readings")) {
+                snapshots[table] = snapshot(db, table)
+            }
+        }
+        helper.runMigrationsAndValidate(name, HISTORY_DATABASE_VERSION, true, *HistoryDatabase.ALL_MIGRATIONS).use { db ->
+            for ((table, before) in snapshots) {
+                val after = snapshot(db, table)
+                assertEquals("existing content of $table must be unchanged", before, if (table == "history_readings") after.map { it.take(it.size - 5) } else after)
+            }
+            db.query("SELECT cgmDeviceId,wearSessionId,probeQrId,parameterVersionId,cgmSampleId FROM history_readings").use { cursor ->
+                assertEquals(120, cursor.count)
+                while (cursor.moveToNext()) for (column in 0..4) assertTrue("legacy ownership/parameters stay unknown", cursor.isNull(column))
+            }
+        }
+    }
+
+    @Test
     fun everyCommittedSchemaVersionMigratesToCurrent() {
         committedSchemaVersions()
             .filter { it < HISTORY_DATABASE_VERSION }

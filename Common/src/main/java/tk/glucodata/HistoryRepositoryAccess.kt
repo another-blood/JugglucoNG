@@ -27,6 +27,14 @@ object HistoryRepositoryAccess {
     @JvmStatic
     fun isRegistered(): Boolean = bridge != null
 
+    fun storeCgmReadings(serial: String, readings: List<CgmComputedReading>, blocking: Boolean): Boolean =
+        runCatching { bridge?.storeCgmReadings(serial, readings, blocking) }
+            .onFailure { Log.stack(TAG, "storeCgmReadings failed", it) }.getOrNull() ?: false
+
+    fun prepareCgmReadings(serial: String, readings: List<CgmComputedReading>): List<CgmComputedReading>? =
+        runCatching { bridge?.prepareCgmReadings(serial, readings) }
+            .onFailure { Log.stack(TAG, "prepareCgmReadings failed", it) }.getOrNull()
+
     @JvmStatic
     fun resetBackfillFlag() {
         runCatching { bridge?.resetBackfillFlag() }

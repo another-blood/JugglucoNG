@@ -404,6 +404,10 @@ class AnytimeBleManager(
     private val ct5Random = SecureRandom()
     // Native Yuwell algorithm inputs have no start-id field; the raw arrays must
     // represent glucose ids from 0..current. Keep the full session history.
+    private var provenanceLiveVerified = false
+    private val pendingProvenance = mutableMapOf<Long, tk.glucodata.CgmSampleEvidence>()
+    private var provenanceConfigurationKey = ""
+    private val provenanceContexts = mutableMapOf<String, tk.glucodata.CgmAcquisitionContext>()
     private val rawAlgorithmWindow = java.util.TreeMap<Int, AnytimeRawRecord>()
     private val pendingNativeRecomputeIds = java.util.TreeSet<Int>()
 
@@ -1356,6 +1360,7 @@ class AnytimeBleManager(
             }
             AnytimeWearPolicy.Decision.QUARANTINE -> {
                 rawLiveObservedThisConnection = false
+                provenanceLiveVerified = false
                 // Do not read a potentially new probe into the old wear's clock
                 // while its live rollback is still being confirmed.
                 stopHistoryBackfill(rememberForReconnect = true)
@@ -1373,6 +1378,8 @@ class AnytimeBleManager(
         try { AnytimeWearStore.rollover(ctx, id, keepQr); tk.glucodata.WearCalibrationBoundary.begin(ctx, id, newStart) }
         catch (t: Exception) { Log.stack(TAG, "wear archive failed; sample quarantined", t); return false }
         manualHistoryRewrite = null
+        provenanceLiveVerified = false
+        pendingProvenance.clear()
         if (!keepQr) { qr = null; voltageFlag = 0; pendingKrPush = false }
         AnytimeAlgorithm.clearCalibratorState(id)
         AnytimeAlgorithm.clearNativePortState(id)
@@ -3867,6 +3874,13 @@ class AnytimeBleManager(
             highestLiveIdForWear = maxOf(highestLiveIdForWear, anchorId)
             maybeStartFreshPostLiveBackfill(anchorId)
         }
+        provenanceContext("RAW_INPUT")?.let { acquisition ->
+            tk.glucodata.CgmProvenance.safely(context) { store -> store.capture(acquisition, records.map { rec ->
+                tk.glucodata.CgmAcquiredSample(anytimeTimelineSampleMs(glucoseTimelineStartAtMs, rec.glucoseId, intervalMs,
+                    now - rec.indexInPacket * intervalMs), rec.glucoseId,
+                    AnytimeProvenance.rawFingerprint(rec.glucoseId, rec.iwNa, rec.ibNa, rec.temperatureC))
+            }) }
+        }
         // Store the whole batch before ordered history replay; live frames are also
         // processed ascending. Old/duplicate pushes never advance either model.
         for (rec in records) synchronized(rawAlgorithmWindow) { rawAlgorithmWindow[rec.glucoseId] = rec }
@@ -4427,6 +4441,7 @@ class AnytimeBleManager(
 
     private fun updateTimelineFromLiveGlucoseId(glucoseId: Int, sampleMs: Long, intervalMs: Long) {
         if (glucoseId < 0 || intervalMs <= 0L) return
+        provenanceLiveVerified = true
         // Callers run clearStaleRuntimeStateBeforeLiveRecord first, which resets
         // lastGlucoseId to -1 on a genuine rollback, so a re-activation still anchors
         // from its own first id.
@@ -4556,6 +4571,17 @@ class AnytimeBleManager(
             return false
         }
         val result = applyUserCalibration(result, sampleMs)
+        var liveBinding: tk.glucodata.CgmSampleBinding? = null
+        var liveStorageId: String? = null
+        if (live && !history && !skipHistoryImport) {
+            val offeredBinding = tk.glucodata.CgmProvenance.capture(context, listOfNotNull(sampleEvidence(sampleMs, result, false)))[sampleMs]
+            val offered = tk.glucodata.CgmComputedReading(sampleMs, result.mgdl, rawMgdl, binding = offeredBinding)
+            val retained = tk.glucodata.HistorySyncAccess.prepareCgmReadings(SerialNumber.orEmpty(), listOf(offered))?.singleOrNull()
+            if (retained != null && (retained.timestampMs != sampleMs || retained.valueMgdl != result.mgdl || retained.rawMgdl != rawMgdl)) return false
+            if (retained == null && sampleMs <= lastGlucoseAtMs) return false
+            liveBinding = retained?.binding ?: offeredBinding
+            liveStorageId = retained?.storageSensorId
+        }
         val newest = sampleMs >= lastGlucoseAtMs
         if (result.calibrationStatus != AnytimeCalibrationPolicy.CALIBRATION_STATUS_UNKNOWN) {
             lastAlgorithmCalibrationStatus = result.calibrationStatus
@@ -4598,7 +4624,7 @@ class AnytimeBleManager(
             if (history && !live) {
                 queueHistoryReadingForRoom(sampleMs, result)
             } else {
-                importedImmediateRoomPoint = mirrorReadingIntoRoom(sampleMs, result)
+                importedImmediateRoomPoint = mirrorReadingIntoRoom(sampleMs, result, liveBinding, liveStorageId)
             }
             if (importedImmediateRoomPoint) {
                 persistTemperatureHistory(
@@ -4820,9 +4846,34 @@ class AnytimeBleManager(
         return runCatching { Natives.str2sensorptr(canonical) }.getOrDefault(0L)
     }
 
+    @Synchronized
+    private fun provenanceContext(algorithm: String): tk.glucodata.CgmAcquisitionContext? {
+        val ctx = Applic.app ?: return null
+        val id = SerialNumber ?: return null
+        val key = "$glucoseTimelineStartAtMs:$provenanceLiveVerified:${qr?.rawQr}:$familyEntry:${AnytimeWearStore.session(ctx, id)}:" +
+            "$lastReferenceBgMgdlTimes10:$lastReferenceBgGlucoseId:${tk.glucodata.CalibrationAccess.getRevision()}:" +
+            AnytimeRegistry.findRecord(ctx, id)?.sensorId
+        if (key != provenanceConfigurationKey) { provenanceContexts.clear(); provenanceConfigurationKey = key }
+        return provenanceContexts.getOrPut(algorithm) { AnytimeProvenance.context(ctx, id, glucoseTimelineStartAtMs, provenanceLiveVerified,
+            qr, familyEntry, algorithm,
+            runCatching { tk.glucodata.CalibrationAccess.getIntegratedCalibrationFingerprint(id, false) }.getOrDefault(0L),
+            lastReferenceBgMgdlTimes10, lastReferenceBgGlucoseId) }
+    }
+
+    private fun sampleEvidence(sampleMs: Long, result: AnytimeAlgorithm.Result, history: Boolean): tk.glucodata.CgmSampleEvidence? {
+        val acquisition = provenanceContext(result.source.name) ?: return null
+        val input = synchronized(rawAlgorithmWindow) { rawAlgorithmWindow[result.glucoseId] }
+        return tk.glucodata.CgmSampleEvidence(acquisition, tk.glucodata.CgmAcquiredSample(sampleMs, result.glucoseId,
+            AnytimeProvenance.rawFingerprint(result.glucoseId, input?.iwNa ?: result.iwNa,
+                input?.ibNa ?: result.ibNa, input?.temperatureC ?: result.temperatureC), result.mgdl,
+            result.rawMgdl.takeIf { it.isFinite() } ?: result.mgdl,
+            history && validManualHistoryRewrite()?.canReplace(result.glucoseId, result.historyCompletePrefix) == true))
+    }
+
     private fun queueHistoryReadingForRoom(sampleMs: Long, result: AnytimeAlgorithm.Result) {
         val queued = historyRoomImportBuffer.queue(sampleMs, result,
             replaceExisting = validManualHistoryRewrite()?.canReplace(result.glucoseId, result.historyCompletePrefix) == true)
+        if (queued) sampleEvidence(sampleMs, result, true)?.let { pendingProvenance[sampleMs] = it }
         val tally = activeHistoryTally
         if (tally != null) {
             // Batched accounting; the caller logs one summary line for the range.
@@ -4877,9 +4928,19 @@ class AnytimeBleManager(
         if (pending.isEmpty()) return
         pending.groupBy { it.source }.forEach { (source, imports) ->
             runCatching {
+                val bindings = tk.glucodata.CgmProvenance.capture(Applic.app, imports.mapNotNull { pendingProvenance.remove(it.reading.timestampMs) })
+                val offered = imports.map { item -> tk.glucodata.CgmComputedReading(item.reading.timestampMs,
+                    item.reading.storageGlucoseMgdl, item.rawMgdl, binding = bindings[item.reading.timestampMs]) }
+                val retained = tk.glucodata.CgmProvenance.prepareHistory(Applic.app, name, offered)
+                val originalsByMinute = imports.associateBy { it.reading.timestampMs / 60000 }
+                val accepted = retained.map { actual ->
+                    val original = originalsByMinute.getValue(actual.timestampMs / 60000)
+                    original.copy(reading = original.reading.copy(timestampMs = actual.timestampMs,
+                        glucoseMgdl = actual.valueMgdl, rawMgdl = actual.rawMgdl, cgmBinding = actual.binding, cgmStorageSensorId = actual.storageSensorId), rawMgdl = actual.rawMgdl)
+                }
                 val imported = VirtualGlucoseSensorBridge.importHistory(
                     sensorSerial = name,
-                    readings = imports.map { it.reading },
+                    readings = accepted.map { it.reading },
                     logLabel = "Anytime $source",
                     nearDuplicateWindowMs = if (manualHistoryRewrite?.active != true &&
                         (source == AnytimeAlgorithm.Source.LINEAR || source == AnytimeAlgorithm.Source.MODEL)
@@ -4906,14 +4967,16 @@ class AnytimeBleManager(
                                 "(ids=$firstId..$lastId rawLast=${"%.1f".format(raw)} mg/dL)"
                     )
                     historyRoomImportBuffer.markImported(imports)
-                    manualHistoryRewrite?.takeIf { it.active }?.didWrite(imports.map { it.glucoseId })
+                    manualHistoryRewrite?.takeIf { it.active }?.didWrite(accepted.filter { it.reading.cgmBinding?.allowHistoryRewrite == true }.map { it.glucoseId })
                     // Mirror the accepted batch into native storage so history
                     // reaches the watch mirror and phone↔phone followers. Ascending
                     // order lets the batch rewind the mirror cursor once, from the
                     // lowest index it touched (backstream/backhistory only ever move
                     // backward) — the reconnect-recovery cost that used to justify
                     // skipping native for history entirely.
-                    mirrorHistoryBatchIntoNative(imports.sortedBy { it.reading.timestampMs })
+                    val currentWear = AnytimeWearStore.session(Applic.app, name)
+                    mirrorHistoryBatchIntoNative(accepted.filter { it.reading.cgmBinding?.wearId == currentWear &&
+                        it.reading.cgmBinding?.parameterVersionId != null }.sortedBy { it.reading.timestampMs })
                 }
             }.onFailure { Log.stack(TAG, "flushPendingHistoryRoomImports", it) }
         }
@@ -4935,15 +4998,18 @@ class AnytimeBleManager(
         }.onFailure { Log.stack(TAG, "persistTemperatureHistory", it) }
     }
 
-    private fun mirrorReadingIntoRoom(sampleMs: Long, result: AnytimeAlgorithm.Result): Boolean {
+    private fun mirrorReadingIntoRoom(sampleMs: Long, result: AnytimeAlgorithm.Result, frozenBinding: tk.glucodata.CgmSampleBinding? = null, storageId: String? = null): Boolean {
         val name = SerialNumber ?: return false
         return runCatching {
+            val binding = frozenBinding
             val imported = VirtualGlucoseSensorBridge.importHistory(
                 sensorSerial = name,
                 readings = listOf(
                     VirtualGlucoseSensorBridge.Reading(
                         timestampMs = sampleMs,
                         glucoseMgdl = result.mgdl,
+                        cgmBinding = binding,
+                        cgmStorageSensorId = storageId,
                         rawMgdl = if (result.rawMgdl.isNaN()) result.mgdl else result.rawMgdl,
                     )
                 ),
@@ -5216,7 +5282,7 @@ class AnytimeBleManager(
                     "\n温度因子=${n(trace.temperatureMultiplier)} · 步长=${n(trace.kAuto)} · 前值=${n(trace.previousFilteredMmol)}" +
                     "\n滤波前=${n(trace.unfilteredMmol)} · 滤波后=${n(trace.filteredMmol)} · 本地校准后=${n(lastAlgorithmResult?.mmol ?: Float.NaN)} mmol/L"
             } ?: "\n最近实际计算：暂无可核对采样；上面的 K0 为配置值") +
-            (manualHistoryRewrite?.let { "\n历史修订：${it.status}" } ?: "")
+            (manualHistoryRewrite?.let { "\n历史修订：${it.status}" } ?: "") + "\n" + tk.glucodata.CgmProvenance.describe(ctx, id, lastGlucoseAtMs)
     }
 
     override fun setQrCalibration(rawQr: String): Boolean {
@@ -5250,6 +5316,8 @@ class AnytimeBleManager(
             persistBackfillCursor(completed = true)
             interruptedBackfillFromId = -1
         }
+        flushPendingHistoryRoomImports()
+        provenanceLiveVerified = false
         persistAlgorithmState()
         AnytimeWearStore.bindQr(ctx, id, parsed.rawQr, glucoseTimelineStartAtMs)
         qr = parsed

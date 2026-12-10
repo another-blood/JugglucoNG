@@ -15,25 +15,28 @@ import tk.glucodata.drivers.sibionics.SibionicsRegistry
 import java.util.UUID
 
 /** Passive identity index. It never starts, ends or resets a physical sensor. */
-internal class HealthConnectSources(context: Context) :
-    SQLiteOpenHelper(context, "health-connect-sources.db", null, 1) {
+internal class HealthConnectSources(private val context: Context,
+    private val sampleWears: (String, List<BloodGlucoseRecord>) -> Map<Long, String> = { serial, records -> storedWearBindings(context, serial, records) }) :
+    SQLiteOpenHelper(context, "health-connect-sources.db", null, 2) {
     data class Source(val serial: String, val uid: String, val manufacturer: String?, val model: String?) {
         val shortId get() = "cgm-${uid.take(8)}"
         val label get() = listOfNotNull(manufacturer, model, shortId).joinToString(" · ")
         val device get() = Device(Device.TYPE_UNKNOWN, manufacturer, listOfNotNull(model, shortId).joinToString(" · "))
         val fingerprint get() = "$manufacturer\u0000$model\u0000$uid"
     }
-    data class RecordSource(val recordId: String, val source: Source, val wearId: String?, val epochMs: Long, val uploaded: Boolean)
+    data class RecordSource(val recordId: String, val source: Source, val wearId: String?, val epochMs: Long, val uploaded: Boolean, val wearBasis: String = "unknown")
 
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL("CREATE TABLE sources(serial TEXT PRIMARY KEY, uid TEXT NOT NULL UNIQUE, manufacturer TEXT, model TEXT, published TEXT)")
         db.execSQL("CREATE TABLE aliases(alias TEXT PRIMARY KEY, serial TEXT NOT NULL)")
         db.execSQL("CREATE TABLE wears(id TEXT PRIMARY KEY, serial TEXT NOT NULL, start_ms INTEGER NOT NULL)")
         db.execSQL("CREATE INDEX wears_source_time ON wears(serial, start_ms)")
-        db.execSQL("CREATE TABLE records(record_id TEXT PRIMARY KEY, serial TEXT NOT NULL, wear_id TEXT, epoch_ms INTEGER NOT NULL, uploaded INTEGER NOT NULL DEFAULT 0, health_id TEXT)")
+        db.execSQL("CREATE TABLE records(record_id TEXT PRIMARY KEY, serial TEXT NOT NULL, wear_id TEXT, epoch_ms INTEGER NOT NULL, uploaded INTEGER NOT NULL DEFAULT 0, health_id TEXT, wear_basis TEXT NOT NULL DEFAULT 'legacy_time_index')")
         db.execSQL("CREATE UNIQUE INDEX records_health_id ON records(health_id)")
     }
-    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        if (oldVersion < 2) db.execSQL("ALTER TABLE records ADD COLUMN wear_basis TEXT NOT NULL DEFAULT 'legacy_time_index'")
+    }
 
     @Synchronized fun register(serial: String, alias: String = serial, manufacturer: String? = null, model: String? = null): Source {
         require(serial.isNotBlank() && alias.isNotBlank())
@@ -84,6 +87,8 @@ internal class HealthConnectSources(context: Context) :
 
     /** Keep exact legacy clientRecordIds; identity is additional local metadata. */
     @Synchronized fun index(source: Source, records: List<BloodGlucoseRecord>, uploaded: Boolean, healthIds: List<String>? = null) {
+        val reusableSource = source.manufacturer in setOf("Yuwell", "Sibionics")
+        val explicitWears = if (reusableSource) runCatching { sampleWears(source.serial, records) }.getOrDefault(emptyMap()) else emptyMap()
         writableDatabase.beginTransaction()
         try { records.forEachIndexed { n, record ->
             val id = requireNotNull(record.metadata.clientRecordId)
@@ -91,7 +96,10 @@ internal class HealthConnectSources(context: Context) :
             val existed = lookup(id)
             val values = ContentValues().apply {
                 put("record_id", id); put("serial", source.serial); put("epoch_ms", epochMs)
-                put("wear_id", existed?.wearId ?: wearAt(source.serial, epochMs))
+                val explicitWear = if (reusableSource) explicitWears[epochMs]
+                    ?: existed?.takeIf { it.wearBasis == "explicit_sample" }?.wearId else null
+                put("wear_id", if (reusableSource) explicitWear else existed?.wearId ?: wearAt(source.serial, epochMs))
+                put("wear_basis", if (explicitWear != null) "explicit_sample" else if (reusableSource) "unknown" else "legacy_time_index")
                 put("uploaded", if (uploaded) 1 else 0)
             }
             // Providers return IDs in input order. Never guess a mapping if a
@@ -109,11 +117,35 @@ internal class HealthConnectSources(context: Context) :
     }
     @Synchronized fun find(query: String): Source? = all().filter { it.uid.equals(query, true) || it.shortId.equals(query, true) || it.serial == query }.singleOrNull()
         ?: lookup(query)?.source
-    @Synchronized fun lookup(id: String): RecordSource? = readableDatabase.query("records", arrayOf("record_id", "serial", "wear_id", "epoch_ms", "uploaded"), "record_id=? OR health_id=?", arrayOf(id, id), null, null, null).use {
-        if (it.moveToFirst()) bySerial(it.getString(1))?.let { source -> RecordSource(it.getString(0), source, it.getString(2), it.getLong(3), it.getInt(4) != 0) } else null
+    @Synchronized fun lookup(id: String): RecordSource? = readableDatabase.query("records", arrayOf("record_id", "serial", "wear_id", "epoch_ms", "uploaded", "wear_basis"), "record_id=? OR health_id=?", arrayOf(id, id), null, null, null).use {
+        if (it.moveToFirst()) bySerial(it.getString(1))?.let { source -> RecordSource(it.getString(0), source,
+            it.getString(2).takeIf { _ -> source.manufacturer !in setOf("Yuwell", "Sibionics") || it.getString(5) == "explicit_sample" },
+            it.getLong(3), it.getInt(4) != 0, it.getString(5)) } else null
     }
 
     companion object {
+        private fun storedWearBindings(context: Context, serial: String, records: List<BloodGlucoseRecord>): Map<Long, String> {
+            if (!context.getDatabasePath("glucose_history.db").isFile) return emptyMap()
+            return kotlinx.coroutines.runBlocking {
+                val dao = tk.glucodata.data.HistoryDatabase.getInstance(context).historyDao()
+                val ids = SensorIdentity.resolveRoomQuerySensorIds(serial).ifEmpty { listOf(serial) }
+                val times = records.map { it.time.toEpochMilli() }.distinct()
+                val rows = ids.flatMap { id -> times.chunked(900).flatMap { dao.getSensorReadingsAtTimestamps(id, it) } }
+                explicitWearBindings(records, rows)
+            }
+        }
+
+        internal fun explicitWearBindings(records: List<BloodGlucoseRecord>, rows: List<tk.glucodata.data.HistoryReading>): Map<Long, String> {
+            val byTime = rows.groupBy { it.timestamp }
+            return records.mapNotNull { record ->
+                val time = record.time.toEpochMilli()
+                val row = byTime[time]?.singleOrNull() ?: return@mapNotNull null
+                val wear = row.wearSessionId ?: return@mapNotNull null
+                if (row.cgmSampleId == null || row.parameterVersionId == null ||
+                    kotlin.math.abs(row.value.toDouble() - record.level.inMilligramsPerDeciliter) > 0.001) null else time to wear
+            }.toMap()
+        }
+
         fun resolve(context: Context, store: HealthConnectSources, alias: String, sensorptr: Long = 0L): Source {
             val serial = SensorIdentity.resolveAppSensorId(alias) ?: alias
             val managed = runCatching { ManagedSensorRuntime.resolveUiSnapshot(serial) }.getOrNull()

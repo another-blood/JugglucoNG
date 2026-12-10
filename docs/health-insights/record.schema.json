@@ -23,7 +23,10 @@
         "method": {"type": ["string", "null"]},
         "source_uid_alias": {"type": ["string", "null"]},
         "local_lookup_id": {"type": ["string", "null"]},
-        "wear_session_alias": {"type": ["string", "null"]}
+        "wear_session_alias": {"type": ["string", "null"]},
+        "probe_qr_alias": {"type": ["string", "null"]},
+        "parameter_version_alias": {"type": ["string", "null"]},
+        "sample_alias": {"type": ["string", "null"]}
       }
     },
     "metrics": {

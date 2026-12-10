@@ -32,6 +32,7 @@ internal object SibionicsProbeStatusText {
         val rebuildPending: Boolean,
         val historyConfigurationMatches: Boolean,
         val historyScopeConfirmed: Boolean = true,
+        val retainedLegacyHistoryCount: Int = 0,
     )
 
     fun format(saved: Saved, runtime: Runtime? = null, showCode: Boolean = false,
@@ -113,6 +114,7 @@ internal object SibionicsProbeStatusText {
             runtime.missingSourceIndex > 0 -> "原始采样待补齐，从 ID=${runtime.missingSourceIndex} 继续；原值保留"
             runtime.historyTransferActive -> "正在接收历史采样，重算等待回填稳定"
             runtime.rebuildPending -> "按当前参数的连续重算尚未完成，原值保留"
+            runtime.retainedLegacyHistoryCount > 0 -> "${runtime.retainedLegacyHistoryCount} 条已有历史缺少本次修订授权或明确参数归属，保留原值和原时间"
             runtime.historyConfigurationMatches -> "本机已有按当前参数完成的历史重算记录"
             else -> "本机尚无按当前参数完成的历史重算记录"
         }

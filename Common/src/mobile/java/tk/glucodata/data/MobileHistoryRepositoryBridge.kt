@@ -10,6 +10,12 @@ import tk.glucodata.chart.MainSensorOwnership
  * the repository class stays untouched.
  */
 object MobileHistoryRepositoryBridge : HistoryRepositoryBridge {
+    override fun storeCgmReadings(sensorSerial: String, readings: List<tk.glucodata.CgmComputedReading>, blocking: Boolean): Boolean =
+        HistoryRepository.storeCgmReadings(sensorSerial, readings, blocking)
+
+    override fun prepareCgmReadings(sensorSerial: String, readings: List<tk.glucodata.CgmComputedReading>): List<tk.glucodata.CgmComputedReading> =
+        kotlinx.coroutines.runBlocking { HistoryRepository().prepareCgmReadings(sensorSerial, readings) }
+
     override fun resetBackfillFlag() = HistoryRepository.resetBackfillFlag()
 
     override fun storeAidexReadingAsync(timestamp: Long, valueMmol: Float, source: Int) =

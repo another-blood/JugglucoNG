@@ -76,6 +76,8 @@ object VirtualGlucoseSensorBridge {
         val calibratedMgdl: Float = Float.NaN,
         val rawMgdl: Float = Float.NaN,
         val rate: Float = Float.NaN,
+        val cgmBinding: tk.glucodata.CgmSampleBinding? = null,
+        val cgmStorageSensorId: String? = null,
     ) {
         val storageGlucoseMgdl: Float
             get() = autoMgdl.takeIf { it.isFinite() && it > 0f } ?: glucoseMgdl
@@ -149,14 +151,16 @@ object VirtualGlucoseSensorBridge {
             values[index] = reading.storageGlucoseMgdl
             rawValues[index] = reading.rawMgdl.takeIf { it.isFinite() && it > 0f } ?: Float.NaN
         }
-        if (!HistorySyncAccess.storeSensorHistoryBatchWithSourceBlocking(
+        val stored = if (ordered.any { it.cgmBinding != null || it.cgmStorageSensorId != null }) HistorySyncAccess.storeCgmReadings(sensorSerial,
+            ordered.map { tk.glucodata.CgmComputedReading(it.timestampMs, it.storageGlucoseMgdl, it.rawMgdl, it.rate.takeIf(Float::isFinite), it.cgmBinding, it.cgmStorageSensorId) })
+        else HistorySyncAccess.storeSensorHistoryBatchWithSourceBlocking(
                 sensorSerial,
                 timestamps,
                 values,
                 rawValues,
                 source,
             )
-        ) {
+        if (!stored) {
             return 0
         }
         Log.i(
