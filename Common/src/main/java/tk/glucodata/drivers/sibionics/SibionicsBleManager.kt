@@ -2379,7 +2379,7 @@ class SibionicsBleManager(
         val acquisition = provenanceContext() ?: return
         tk.glucodata.CgmProvenance.safely(Applic.app) { store -> store.capture(acquisition,
             sampleJournal?.snapshot().orEmpty().filter { it.index in indices }.map { source ->
-                tk.glucodata.CgmAcquiredSample(source.timestampMs, source.index, SibionicsProvenance.rawFingerprint(source))
+                tk.glucodata.CgmAcquiredSample(source.timestampMs, source.index, SibionicsProvenance.rawFingerprint(source), replayInput = SibionicsProvenance.encode(source))
             }) }
     }
 
@@ -2393,7 +2393,7 @@ class SibionicsBleManager(
                 val source = sources[reading.index] ?: SibionicsSourceSample(reading.index, reading.sampleMs,
                     reading.rawMgdl / SibionicsConstants.MGDL_PER_MMOLL, reading.temperatureC, reading.impedance, variant.ordinal)
                 tk.glucodata.CgmAcquiredSample(reading.sampleMs, reading.index, SibionicsProvenance.rawFingerprint(source),
-                    reading.glucoseMgdl, reading.rawMgdl, rewrite)
+                    reading.glucoseMgdl, reading.rawMgdl, rewrite, sources[reading.index]?.let(SibionicsProvenance::encode))
             }) }.orEmpty()
         return readings.map { it.copy(provenance = bindings[it.sampleMs]) }
     }

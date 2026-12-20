@@ -400,10 +400,11 @@ object CalibrationManager {
         val sensorId = resolveSensorId(sensorIdOverride)
         if (!isEnabledForMode(isRawMode, sensorId)) return DoubleArray(0)
         ensureCalibrationStateLoaded()
+        val wear = tk.glucodata.WearCalibrationBoundary.window(Applic.app, sensorId, System.currentTimeMillis())
         val rows = _calibrations.value
             .asSequence()
             .filter { row ->
-                row.isEnabled &&
+                (wear == null || row.timestamp in wear) && row.isEnabled &&
                     matchesMode(row, isRawMode) &&
                     sensorMatches(row.sensorId, sensorId)
             }
@@ -1624,7 +1625,8 @@ object CalibrationManager {
             return cached
         }
 
-        val context = resolveCalibrationContext(isRawMode, currentSensor) ?: return value
+        val stored = resolveCalibrationContext(isRawMode, currentSensor) ?: return value
+        val context = stored.inWear(tk.glucodata.WearCalibrationBoundary.window(Applic.app, currentSensor, timestamp))
         val points = CalibrationMath.resolvePointsForTimestamp(
             allPoints = context.allPoints,
             targetTimestamp = timestamp,
@@ -1682,6 +1684,7 @@ object CalibrationManager {
             algorithm = context.algorithm.storageValue,
             tuning = tuning,
             applyToPast = key.applyToPast,
+            wearStarts = tk.glucodata.WearCalibrationBoundary.starts(Applic.app, currentSensor),
         )
         synchronized(seriesCalibrators) {
             // Anything from an older revision is stale by definition; a handful
@@ -1727,7 +1730,8 @@ object CalibrationManager {
         }
         if (samples.isEmpty()) return FloatArray(0)
         val resolvedSensor = resolveSensorId(sensorIdOverride)
-        val windows = timestamps.map { tk.glucodata.WearCalibrationBoundary.window(Applic.app, resolvedSensor, it) }
+        val starts = tk.glucodata.WearCalibrationBoundary.starts(Applic.app, resolvedSensor)
+        val windows = timestamps.map { tk.glucodata.WearCalibrationBoundary.window(starts, it) }
         if (windows.any { it != null }) {
             // Avoid the transmitter-keyed context cache across physical wears.
             val stored = resolveCalibrationContext(isRawMode, resolvedSensor) ?: return values.copyOf()
@@ -1824,7 +1828,23 @@ object CalibrationManager {
         if (context == null) {
             return FloatArray(samples.size) { index -> samples[index].value }
         }
-        return evaluateCalibratedSeries(samples, isRawMode, emitDiagnostics, context)
+        val starts = tk.glucodata.WearCalibrationBoundary.starts(Applic.app, resolvedSensor)
+        if (starts.isEmpty()) return evaluateCalibratedSeries(samples, isRawMode, emitDiagnostics, context)
+        val output = FloatArray(samples.size) { samples[it].value }
+        for ((wear, indices) in samples.indices.groupBy { tk.glucodata.WearCalibrationBoundary.window(starts, samples[it].timestamp) }) {
+            val local = context.inWear(wear)
+            if (local.allPoints.none { it.isEnabled }) continue
+            val result = evaluateCalibratedSeries(indices.map { samples[it] }, isRawMode,
+                emitDiagnostics && indices.last() == samples.lastIndex, local)
+            indices.forEachIndexed { n, index -> output[index] = result[n] }
+        }
+        return output
+    }
+
+    private fun CalibrationContext.inWear(wear: LongRange?): CalibrationContext {
+        if (wear == null) return this
+        val local = allPoints.filter { it.timestamp in wear }
+        return copy(allPoints = local, earliestPoint = local.filter { it.isEnabled }.minByOrNull { it.timestamp })
     }
 
     private fun evaluateCalibratedSeries(

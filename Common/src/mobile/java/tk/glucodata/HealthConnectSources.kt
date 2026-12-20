@@ -87,7 +87,7 @@ internal class HealthConnectSources(private val context: Context,
 
     /** Keep exact legacy clientRecordIds; identity is additional local metadata. */
     @Synchronized fun index(source: Source, records: List<BloodGlucoseRecord>, uploaded: Boolean, healthIds: List<String>? = null) {
-        val reusableSource = source.manufacturer in setOf("Yuwell", "Sibionics")
+        val reusableSource = source.manufacturer in setOf("Yuwell", "Sibionics", "MicroTech", "Glutec")
         val explicitWears = if (reusableSource) runCatching { sampleWears(source.serial, records) }.getOrDefault(emptyMap()) else emptyMap()
         writableDatabase.beginTransaction()
         try { records.forEachIndexed { n, record ->
@@ -119,7 +119,7 @@ internal class HealthConnectSources(private val context: Context,
         ?: lookup(query)?.source
     @Synchronized fun lookup(id: String): RecordSource? = readableDatabase.query("records", arrayOf("record_id", "serial", "wear_id", "epoch_ms", "uploaded", "wear_basis"), "record_id=? OR health_id=?", arrayOf(id, id), null, null, null).use {
         if (it.moveToFirst()) bySerial(it.getString(1))?.let { source -> RecordSource(it.getString(0), source,
-            it.getString(2).takeIf { _ -> source.manufacturer !in setOf("Yuwell", "Sibionics") || it.getString(5) == "explicit_sample" },
+            it.getString(2).takeIf { _ -> source.manufacturer !in setOf("Yuwell", "Sibionics", "MicroTech", "Glutec") || it.getString(5) == "explicit_sample" },
             it.getLong(3), it.getInt(4) != 0, it.getString(5)) } else null
     }
 

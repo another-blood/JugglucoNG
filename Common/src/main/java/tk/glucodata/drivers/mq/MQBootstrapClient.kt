@@ -22,6 +22,7 @@ data class MQBootstrapConfig(
     val restoredLastProcessed: Float? = null,
     val restoredKValue: Float? = null,
     val restoredBValue: Float? = null,
+    val qrSeedFingerprint: String? = null,
 )
 
 data class MQAuthCredentials(
@@ -144,7 +145,8 @@ object MQBootstrapClient {
         qrCode?.trim()?.takeIf { it.isNotEmpty() }?.let { code ->
             val result = qrLookup(code)
             val qrConfig = result.config?.let {
-                it.copy(sensitivity = MQBootstrapSeed.normalizeSensitivity(it.sensitivity, merged?.transmitter10))
+                val normalized = MQBootstrapSeed.normalizeSensitivity(it.sensitivity, merged?.transmitter10)
+                it.copy(sensitivity = normalized, qrSeedFingerprint = normalized?.let { tk.glucodata.CgmProvenanceStore.digest(code) })
             }
             if (result.config?.sensitivity != null && qrConfig?.sensitivity == null) {
                 Log.w(TAG, "MQ QR sensitivity withheld: invalid sensitivity or unavailable transmitter scale")
@@ -445,6 +447,7 @@ object MQBootstrapClient {
             deviation = other.deviation ?: deviation,
             transmitter10 = other.transmitter10 ?: transmitter10,
             sensitivity = other.sensitivity ?: sensitivity,
+            qrSeedFingerprint = if (other.sensitivity != null) other.qrSeedFingerprint else qrSeedFingerprint,
             algorithmVersion = other.algorithmVersion ?: algorithmVersion,
             packages = other.packages ?: packages,
             multiplier = other.multiplier ?: multiplier,

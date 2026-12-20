@@ -1173,6 +1173,10 @@ class MQBleManager(
         lastBeginWorkCandidate = null
         kValue = 0f
         bValue = 0f
+        sensitivitySeed = 0f
+        algorithmVersion = MQConstants.ALGO_DEFAULT_VERSION
+        multiplier = MQConstants.ALGO_DEFAULT_MULTIPLIER.toFloat()
+        packages = MQConstants.ALGO_DEFAULT_PACKAGES
     }
 
     private fun clearPendingBgBurst() {
@@ -1309,9 +1313,13 @@ class MQBleManager(
         lastBootstrapFailure = result.failure
         lastBootstrapMessage = result.message.orEmpty()
         if (result.config != null) {
-            val config = if (localResetPending || lastObservedPacketIndex >= 0) {
-                MQSessionRestorePolicy.withoutSession(result.config)
-            } else result.config
+            val suppressRestore = localResetPending || lastObservedPacketIndex >= 0
+            val config = if (suppressRestore && result.config.snapshotId != null) {
+                // The continue-wear response can overwrite the QR-derived seed. A late
+                // response must not import its patch configuration into another session.
+                MQBootstrapConfig(protocolType = result.config.protocolType, deviation = result.config.deviation,
+                    transmitter10 = result.config.transmitter10)
+            } else if (suppressRestore) MQSessionRestorePolicy.withoutSession(result.config) else result.config
             MQRegistry.applyBootstrapConfig(context, sensorId, config)
             restoreFromPersistence(context)
             if (reason == "manual" && config.restoredKValue == null &&
@@ -1326,7 +1334,7 @@ class MQBleManager(
                 persistAlgorithmState()
                 Log.i(TAG, "MQ explicit vendor bootstrap: next sample will initialize from refreshed sensitivity")
             }
-            importBootstrapHistory(result.history, sensorId)
+            if (!suppressRestore) importBootstrapHistory(result.history, sensorId)
             maybeFetchCloudHistoryBackfillAsync(context, "bootstrap-$reason", config.snapshotId)
             if (hasUsableSlopeSeed()) {
                 lastBootstrapFailure = MQBootstrapFailure.NONE
@@ -1668,7 +1676,9 @@ class MQBleManager(
         return syntheticReference
     }
 
-    private fun calculateVendorGlucose(rec: MQBgRecord, sampleMs: Long): MQAlgorithm.Result? {
+    private data class Calculated(val result: MQAlgorithm.Result, val input: tk.glucodata.CgmLiveInput?)
+
+    private fun calculateVendorGlucose(rec: MQBgRecord, sampleMs: Long, revision: Boolean = false): Calculated? {
         val initTimeMinutes = calculateInitTimeMinutes(sampleMs)
         val previousProcessed = lastProcessed
         val manualReference = pendingReferenceBgTimes10Mmol.takeIf { it > 0.0 && rec.packetIndex > 8 } ?: 0.0
@@ -1736,7 +1746,11 @@ class MQBleManager(
                 result.glucoseMmol,
             ),
         )
-        return if (result.glucoseTimes10Mmol > 0) result else null
+        if (result.glucoseTimes10Mmol <= 0) return null
+        val input = runCatching { MQProvenance.input(Applic.app, SerialNumber, sensorStartAtMs, sampleMs, result,
+            algorithmVersion, packages, multiplier, sensitivitySeed, revision, initTimeMinutes,
+            previousProcessed, seedK, seedB, reference) }.getOrNull()
+        return Calculated(result, input)
     }
 
     private fun applyPendingCalibrationFromLatestSample(): Boolean {
@@ -1764,7 +1778,7 @@ class MQBleManager(
                 lastBatteryRaw.coerceAtLeast(0).toByte(),
             ),
         )
-        val result = calculateVendorGlucose(rec, sampleMs) ?: return false
+        val (result, input) = calculateVendorGlucose(rec, sampleMs, revision = true) ?: return false
         lastPacketIndex = maxOf(lastPacketIndex, rec.packetIndex)
         persistAlgorithmState()
         if (sampleMs >= lastGlucoseAtMs) {
@@ -1772,7 +1786,7 @@ class MQBleManager(
             lastGlucoseMgdlTimes10 = result.mgdlTimes10
         }
         mirrorReadingIntoNative(sampleMs, result)
-        emitGlucose(result, sampleMs)
+        emitGlucose(result, sampleMs, input)
         armNoDataWatchdog()
         Log.i(TAG, "Applied local MQ calibration immediately from packet=${rec.packetIndex}")
         return true
@@ -1895,8 +1909,8 @@ class MQBleManager(
                 Log.w(TAG, "Ignoring MQ BG record with unexpected marker 0x%02X".format(rec.marker))
                 continue
             }
-            val result = calculateVendorGlucose(rec, sampleMs)
-            if (result == null) {
+            val calculated = calculateVendorGlucose(rec, sampleMs)
+            if (calculated == null) {
                 Log.w(
                     TAG,
                     "Skipping glucose emit for packet=${rec.packetIndex}: current=${rec.sampleCurrent} seedK=%.2f b=%.2f pendingRef=%.1f".format(
@@ -1907,13 +1921,14 @@ class MQBleManager(
                 )
                 continue
             }
+            val (result, input) = calculated
             if (sampleMs >= lastGlucoseAtMs) {
                 lastGlucoseAtMs = sampleMs
                 lastGlucoseMgdlTimes10 = result.mgdlTimes10
             }
             highestProcessedPacketIndex = maxOf(highestProcessedPacketIndex, rec.packetIndex)
             mirrorReadingIntoNative(sampleMs, result)
-            emitGlucose(result, sampleMs)
+            emitGlucose(result, sampleMs, input)
             Applic.app?.let { maybeUploadLiveReportAsync(it, rec, result) }
         }
         if (highestProcessedPacketIndex != lastPacketIndex) {
@@ -1923,13 +1938,13 @@ class MQBleManager(
         armNoDataWatchdog()
     }
 
-    private fun emitGlucose(result: MQAlgorithm.Result, sampleMs: Long) {
+    private fun emitGlucose(result: MQAlgorithm.Result, sampleMs: Long, input: tk.glucodata.CgmLiveInput?) {
         val alarm = 0L
         val rateShort = 0  // we don't compute trend rate yet
         val mgdlTimes10 = result.mgdlTimes10.toLong() and 0xFFFFFFFFL
         val res = (alarm shl 48) or ((rateShort.toLong() and 0xFFFF) shl 32) or mgdlTimes10
         try {
-            handleGlucoseResult(res, sampleMs)
+            handleGlucoseResult(res, sampleMs, Float.NaN, input)
         } catch (t: Throwable) {
             Log.stack(TAG, "emitGlucose", t)
         }

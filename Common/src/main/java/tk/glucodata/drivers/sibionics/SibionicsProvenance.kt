@@ -27,6 +27,7 @@ internal object SibionicsProvenance {
             confirmedAt.takeIf { it > 0 },
             "${if (variant.usesV116AAlgorithm) "V116A" else "V115G"}:${selection.name}",
             JSONObject().put("algorithm_revision", "sibionics-rebuild-v6").put("variant", variant.name)
+                .put("active_references", tk.glucodata.CalibrationAccess.activeReferencesSince(serial, startMs))
                 .put("effective_initial_sensitivity", sensitivity).put("manual_override", manual)
                 .put("factory_sensitivity", SibionicsProbeCalibration.sensitivity(probeCode) ?: JSONObject.NULL)
                 .put("uses_default_parameters", !manual && factory == null && legacy == null)
@@ -34,6 +35,10 @@ internal object SibionicsProvenance {
                 .put("legacy_short_code_sensitivity", legacy ?: JSONObject.NULL)
                 .put("qr_ownership_confirmed", probeCode != null && confirmedAt > 0 && !SibionicsRegistry.probeChanged(context, serial))
                 .put("manual_calibration_fingerprint", calibrationFingerprint.toString()))
+    }
+
+    fun encode(source: SibionicsSourceSample) = with(source) {
+        "${rawMmol.toRawBits()},${temperatureC.toRawBits()},${impedance.toRawBits()},$variantId"
     }
 
     fun rawFingerprint(sample: SibionicsSourceSample): String = CgmProvenanceStore.digest(

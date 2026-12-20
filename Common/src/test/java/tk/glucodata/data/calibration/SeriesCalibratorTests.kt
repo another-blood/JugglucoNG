@@ -41,6 +41,18 @@ class SeriesCalibratorTests {
             applyToPast = applyToPast,
         )
 
+    @Test fun earlierAnchorCannotCrossAProbeBoundaryEvenWithApplyToPast() {
+        val t = CalibrationTuning.DEFAULT
+        val point = points().first()
+        val boundary = point.timestamp + hour
+        val series = SeriesCalibrator(listOf(point), point, t.algorithm, t, true, listOf(start, boundary))
+        val original = 110f
+        assertEquals(reference(listOf(point), original, boundary-1, t, true), series.calibrate(original, boundary-1))
+        assertEquals(original, series.calibrate(original, boundary))
+        assertEquals(original, series.calibrate(original, start-1))
+        assertEquals(3, series.resolvedStretchCount)
+    }
+
     private val tunings = listOf(
         CalibrationTuning.DEFAULT,
         CalibrationTuning.DEFAULT.copy(algorithm = CalibrationMath.ALG_ADAPTIVE_ENSEMBLE),

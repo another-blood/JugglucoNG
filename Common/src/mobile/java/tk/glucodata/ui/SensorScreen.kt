@@ -298,6 +298,12 @@ fun SensorScreen(
     var showAnytimeWizard by remember { mutableStateOf(false) }
     var showOttaiWizard by remember { mutableStateOf(false) }
 
+    var showWearHistory by rememberSaveable { mutableStateOf(false) }
+    if (showWearHistory) {
+        WearHistoryScreen { showWearHistory = false }
+        return
+    }
+
     // Sensor Type Picker Bottom Sheet
     if (showSensorPicker) {
         tk.glucodata.ui.components.SensorTypePicker(
@@ -473,6 +479,7 @@ fun SensorScreen(
                     modifier = Modifier.padding(start = titleInset, end = titleInset)
                 )
                 Spacer(modifier = Modifier.height(panelTopGap))
+                WearHistoryEntry { showWearHistory = true }
                 SensorsCgmReadinessBanner(onOpenReadiness = onNavigateToReadiness)
                 Spacer(modifier = Modifier.height(panelPadding))
                 tk.glucodata.ui.components.SensorsEmptyState(
@@ -513,6 +520,7 @@ fun SensorScreen(
                     modifier = Modifier.padding(start = titleInset, bottom = titleBottomPadding)
                     )
                 }
+                item { WearHistoryEntry { showWearHistory = true } }
                 item {
                     SensorsCgmReadinessBanner(
                         modifier = Modifier.padding(bottom = panelPadding),

@@ -12,6 +12,10 @@ package tk.glucodata.drivers.aidex.native.ble
 
 import android.app.AlarmManager
 import android.app.PendingIntent
+import tk.glucodata.CgmAcquisitionContext
+import tk.glucodata.CgmLiveInput
+import tk.glucodata.CgmProvenance
+import tk.glucodata.drivers.aidex.AiDexProvenance
 import android.annotation.SuppressLint
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
@@ -880,6 +884,12 @@ class AiDexBleManager(
     private var historyStoredCount = 0  // entries stored via aidexProcessData this download
     private var historyDownloadStartIndex = 0  // snapshot of starting index for progress display
     private var historyPhase: HistoryPhase = HistoryPhase.IDLE
+    @Volatile private var confirmedWear: CgmAcquisitionContext? = null
+    private val pendingInputs = ArrayList<CgmLiveInput?>()
+
+    override fun liveInput(timestampMs: Long): CgmLiveInput? =
+        AiDexProvenance.frame(confirmedWear?.takeIf { hasAuthoritativeSessionStart && it.wearStartMs == sensorstartmsec }, timestampMs)
+
     private val pendingRoomHistoryTimestamps = ArrayList<Long>()
     private val pendingRoomHistoryValues = ArrayList<Float>()
     private val pendingRoomHistoryRawValues = ArrayList<Float>()
@@ -970,6 +980,7 @@ class AiDexBleManager(
 
     private fun clearPendingRoomHistory(reason: String? = null) {
         if (pendingRoomHistoryTimestamps.isEmpty()) return
+        pendingInputs.clear()
         pendingRoomHistoryTimestamps.clear()
         pendingRoomHistoryValues.clear()
         pendingRoomHistoryRawValues.clear()
@@ -987,7 +998,14 @@ class AiDexBleManager(
         val timestamps = LongArray(size) { index -> pendingRoomHistoryTimestamps[index] }
         val values = FloatArray(size) { index -> pendingRoomHistoryValues[index] }
         val rawValues = FloatArray(size) { index -> pendingRoomHistoryRawValues[index] }
-        val stored = tk.glucodata.HistorySyncAccess.storeSensorHistoryBatchBlocking(
+        val byTime = CgmProvenance.capture(Applic.app, pendingInputs.mapIndexedNotNull { i, input ->
+            input?.let { tk.glucodata.CgmSampleEvidence(it.acquisition, it.sample(values[i], rawValues[i])) }
+        })
+        val stored = if (byTime.isNotEmpty()) {
+            tk.glucodata.HistorySyncAccess.storeCgmReadings(SerialNumber, timestamps.indices.map { i ->
+                tk.glucodata.CgmComputedReading(timestamps[i], values[i], rawValues[i], binding = byTime[timestamps[i]])
+            })
+        } else tk.glucodata.HistorySyncAccess.storeSensorHistoryBatchBlocking(
             sensorSerial = SerialNumber,
             timestamps = timestamps,
             valuesMgdl = values,
@@ -2054,6 +2072,7 @@ class AiDexBleManager(
             clearDefaultParamApplyState()
             defaultParamProbeUserInitiated = false
             noDirectLiveBroadcastFallbackMode = false
+            confirmedWear = null
             clearPendingRoomHistory("new-connection")
             handler.removeCallbacks(noStreamWatchdog)
             handler.removeCallbacks(delayedInitialHistoryRequest)
@@ -2700,6 +2719,7 @@ class AiDexBleManager(
             )
         }
 
+        confirmedWear = null
         if (parsed.isAllZeros) {
             Log.i(TAG, "$source start time: all zeros")
             if (postResetRequestedAtMs > 0L) {
@@ -2796,6 +2816,15 @@ class AiDexBleManager(
             sensorstartmsec = startMs
             Natives.aidexSetStartTime(dataptr, startMs)
         }
+        // Only the device characteristic can establish a wear. Never promote a clock
+        // estimated from an advertisement or a local activation request.
+        confirmedWear = if (startMs == sensorstartmsec && startMs <= System.currentTimeMillis() &&
+            (postResetRequestedAtMs <= 0L || startMs >= postResetRequestedAtMs - 120_000L)) {
+            Applic.app?.let { ctx ->
+                runCatching { tk.glucodata.WearCalibrationBoundary.begin(ctx, SerialNumber, startMs) }
+            }
+            AiDexProvenance.session(SerialNumber, startMs, _firmwareVersion)
+        } else null
         if (lastGlucoseTimeMs < startMs) {
             armFirstValidReadingWait(startMs, "$source-authoritative-start")
         }
@@ -5798,6 +5827,7 @@ class AiDexBleManager(
             try {
                 val rawForStore = HistoryMerge.normalizeRawMgDl(entry.rawMgDl) ?: 0f
                 Natives.aidexStoreHistoryData(dataptr, historicalTimeMs, entry.glucoseMgDl, rawForStore)
+                pendingInputs.add(liveInput(historicalTimeMs))
                 pendingRoomHistoryTimestamps.add(historicalTimeMs)
                 pendingRoomHistoryValues.add(entry.glucoseMgDl)
                 pendingRoomHistoryRawValues.add(rawForStore)
@@ -6236,6 +6266,7 @@ class AiDexBleManager(
         writeIntPref("historyRawNextIndex", 0)
         writeIntPref("historyBriefNextIndex", 0)
         liveOffsetCutoff = 0
+        confirmedWear = null
         clearPendingRoomHistory("reset-sensor")
         Log.i(TAG, "resetSensor: history indices reset to 0")
 

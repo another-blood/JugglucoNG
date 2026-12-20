@@ -586,6 +586,10 @@ object AnytimeRegistry {
     @JvmStatic
     fun loadRawHistory(c: Context, id: String): List<AnytimeRawRecord> {
         val encoded = prefs(c).getString(AnytimeConstants.PREF_RAW_HISTORY_PREFIX + id, null).orEmpty()
+        return decodeRawHistory(encoded)
+    }
+
+    internal fun decodeRawHistory(encoded: String): List<AnytimeRawRecord> {
         if (encoded.isBlank()) return emptyList()
         val out = ArrayList<AnytimeRawRecord>()
         encoded.split(';').forEach { token ->

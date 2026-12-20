@@ -84,6 +84,24 @@ class HistoryMigrationTest {
     }
 
     @Test
+    fun v33KeepsExistingSampleAndParameterBindingsAndDoesNotCreateARevision() {
+        val name = "bound-v33.db"
+        helper.createDatabase(name, 33).use { db ->
+            db.execSQL("""INSERT INTO history_readings(id,timestamp,sensorSerial,value,rawValue,rate,source,
+                firstStoredAt,cgmDeviceId,wearSessionId,probeQrId,parameterVersionId,cgmSampleId)
+                VALUES(45,1791509400005,'SIBI:test',121.25,118.5,NULL,'sensor',1791509401005,'d','w','q','v','s')""")
+        }
+        helper.runMigrationsAndValidate(name, HISTORY_DATABASE_VERSION, true, *HistoryDatabase.ALL_MIGRATIONS).use { db ->
+            db.query("""SELECT * FROM history_readings WHERE id=45 AND timestamp=1791509400005 AND
+                firstStoredAt=1791509401005 AND value=121.25 AND rawValue=118.5 AND cgmDeviceId='d'
+                AND wearSessionId='w' AND probeQrId='q' AND parameterVersionId='v' AND cgmSampleId='s'""").use {
+                assertEquals(1, it.count)
+            }
+            db.query("SELECT * FROM wear_revisions").use { assertEquals(0, it.count) }
+        }
+    }
+
+    @Test
     fun everyCommittedSchemaVersionMigratesToCurrent() {
         committedSchemaVersions()
             .filter { it < HISTORY_DATABASE_VERSION }

@@ -3878,7 +3878,8 @@ class AnytimeBleManager(
             tk.glucodata.CgmProvenance.safely(context) { store -> store.capture(acquisition, records.map { rec ->
                 tk.glucodata.CgmAcquiredSample(anytimeTimelineSampleMs(glucoseTimelineStartAtMs, rec.glucoseId, intervalMs,
                     now - rec.indexInPacket * intervalMs), rec.glucoseId,
-                    AnytimeProvenance.rawFingerprint(rec.glucoseId, rec.iwNa, rec.ibNa, rec.temperatureC))
+                    AnytimeProvenance.rawFingerprint(rec.glucoseId, rec.iwNa, rec.ibNa, rec.temperatureC),
+                    replayInput = AnytimeProvenance.encode(rec))
             }) }
         }
         // Store the whole batch before ordered history replay; live frames are also
@@ -4867,7 +4868,8 @@ class AnytimeBleManager(
             AnytimeProvenance.rawFingerprint(result.glucoseId, input?.iwNa ?: result.iwNa,
                 input?.ibNa ?: result.ibNa, input?.temperatureC ?: result.temperatureC), result.mgdl,
             result.rawMgdl.takeIf { it.isFinite() } ?: result.mgdl,
-            history && validManualHistoryRewrite()?.canReplace(result.glucoseId, result.historyCompletePrefix) == true))
+            history && validManualHistoryRewrite()?.canReplace(result.glucoseId, result.historyCompletePrefix) == true,
+            replayInput = input?.let(AnytimeProvenance::encode)))
     }
 
     private fun queueHistoryReadingForRoom(sampleMs: Long, result: AnytimeAlgorithm.Result) {

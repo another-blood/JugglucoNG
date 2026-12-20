@@ -16,6 +16,8 @@ internal object AnytimeProvenance {
             .put("auto_input_path", if (algorithm == "NATIVE") "transmitter_computed_firmware_parameters_unknown" else "local_algorithm")
             .put("qr_ownership_confirmed", qr != null && AnytimeWearStore.matched(context, serial) &&
                 AnytimeWearStore.hash(qr.rawQr) == context.getSharedPreferences("tk.glucodata_preferences", Context.MODE_PRIVATE).getString("anytime_wear_qr_hash_$serial", null))
+            .put("device_prefix", family.prefix)
+            .put("active_references", tk.glucodata.CalibrationAccess.activeReferencesSince(serial, startMs))
             .put("family", family.family.name).put("qr_format", qr?.format?.name ?: "DEFAULT")
             .put("k", qr?.takeIf { it.hasAlgorithmCalibration }?.k ?: JSONObject.NULL)
             .put("r", qr?.takeIf { it.hasAlgorithmCalibration }?.r ?: JSONObject.NULL)
@@ -31,6 +33,10 @@ internal object AnytimeProvenance {
             if (verified && startMs > 0) AnytimeWearStore.session(context, serial) else null,
             startMs.takeIf { verified && it > 0 }, qr?.rawQr, qr?.format?.name,
             AnytimeWearStore.qrAt(context, serial).takeIf { it > 0 }, algorithm, parameters)
+    }
+
+    fun encode(record: AnytimeRawRecord) = with(record) {
+        "${ibNa.toRawBits()},${iwNa.toRawBits()},${temperatureC.toRawBits()}"
     }
 
     fun rawFingerprint(index: Int, iw: Float, ib: Float, temperature: Float): String =

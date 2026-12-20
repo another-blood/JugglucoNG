@@ -39,6 +39,7 @@ internal object CgmHistoryProvenance {
         if (!managed && existing.cgmSampleId == null) return incoming
         // Provenance migration itself never changes a historical value or its original timestamp.
         if (!rewrite || incoming.wearSessionId == null || incoming.parameterVersionId == null ||
+            (existing.cgmSampleId != null && existing.cgmSampleId != incoming.cgmSampleId) ||
             (existing.wearSessionId != null && existing.wearSessionId != incoming.wearSessionId) ||
             (existing.cgmDeviceId != null && existing.cgmDeviceId != incoming.cgmDeviceId) ||
             existing.timestamp != incoming.timestamp) return existing

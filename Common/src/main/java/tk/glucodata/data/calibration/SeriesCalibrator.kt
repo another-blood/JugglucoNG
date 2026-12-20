@@ -32,9 +32,10 @@ internal class SeriesCalibrator(
     private val algorithm: String,
     private val tuning: CalibrationTuning,
     private val applyToPast: Boolean,
+    private val wearStarts: List<Long> = emptyList(),
 ) {
     private val sortedTimestamps: LongArray =
-        LongArray(allPoints.size) { allPoints[it].timestamp }.also { it.sort() }
+        (allPoints.map { it.timestamp } + wearStarts).sorted().toLongArray()
     private val resolvedByRank = HashMap<Int, List<CalPoint>>()
     private val results = LongFloatResultCache()
 
@@ -58,7 +59,10 @@ internal class SeriesCalibrator(
 
     private fun compute(value: Float, timestamp: Long): Float {
         val points = resolvedByRank.getOrPut(rankOf(timestamp)) {
-            CalibrationMath.resolvePointsForTimestamp(allPoints, timestamp, earliestPoint, tuning)
+            val wear = tk.glucodata.WearCalibrationBoundary.window(wearStarts, timestamp)
+            val local = if (wear == null) allPoints else allPoints.filter { it.timestamp in wear }
+            val earliest = if (wear == null) earliestPoint else local.filter { it.isEnabled }.minByOrNull { it.timestamp }
+            CalibrationMath.resolvePointsForTimestamp(local, timestamp, earliest, tuning)
         }
         if (points.isEmpty()) return value
         val computation = CalibrationMath.computeAlgorithm(

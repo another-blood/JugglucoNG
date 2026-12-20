@@ -8,6 +8,8 @@ import org.json.JSONObject
 import java.security.MessageDigest
 import java.util.UUID
 
+internal data class CgmInput(val id: String, val time: Long, val index: Int, val fingerprint: String, val payload: String?)
+
 /** Acquisition evidence, separate from device aliases and from the glucose values themselves. */
 data class CgmSampleBinding(
     val sampleId: String,
@@ -39,6 +41,8 @@ data class CgmAcquiredSample(
     val valueMgdl: Float? = null,
     val rawMgdl: Float? = null,
     val allowHistoryRewrite: Boolean = false,
+    /** Immutable, driver-specific inputs. Never included in the public export. */
+    val replayInput: String? = null,
 )
 
 /** Immutable write envelope: an async Room writer must not re-read the current configuration. */
@@ -52,9 +56,13 @@ data class CgmSampleEvidence(val acquisition: CgmAcquisitionContext, val sample:
  * Room keeps nullable references to this catalog. No timestamp-only legacy inference.
  */
 class CgmProvenanceStore(context: Context, name: String = "cgm-provenance.db") :
-    SQLiteOpenHelper(context, name, null, 1) {
+    SQLiteOpenHelper(context, name, null, 2) {
     init { setWriteAheadLoggingEnabled(true) }
     override fun onConfigure(db: SQLiteDatabase) { db.setForeignKeyConstraintsEnabled(true) }
+    private fun createInputs(db: SQLiteDatabase) {
+        db.execSQL("CREATE TABLE IF NOT EXISTS replay_inputs(sample_id TEXT PRIMARY KEY NOT NULL REFERENCES samples(id), payload TEXT NOT NULL)")
+        db.execSQL("CREATE TRIGGER IF NOT EXISTS immutable_replay BEFORE UPDATE ON replay_inputs BEGIN SELECT RAISE(ABORT,'immutable replay input'); END")
+    }
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL("CREATE TABLE devices(id TEXT PRIMARY KEY NOT NULL, family TEXT NOT NULL, stable_key TEXT NOT NULL, identity_basis TEXT NOT NULL, created_at INTEGER NOT NULL, UNIQUE(family,stable_key))")
         db.execSQL("CREATE TABLE aliases(alias TEXT PRIMARY KEY NOT NULL, device_id TEXT NOT NULL REFERENCES devices(id))")
@@ -64,6 +72,7 @@ class CgmProvenanceStore(context: Context, name: String = "cgm-provenance.db") :
         db.execSQL("CREATE TABLE samples(id TEXT PRIMARY KEY NOT NULL, device_id TEXT NOT NULL REFERENCES devices(id), wear_id TEXT REFERENCES wears(id), timestamp_ms INTEGER NOT NULL, sample_index INTEGER NOT NULL, raw_fingerprint TEXT NOT NULL, qr_id TEXT REFERENCES probe_qrs(id), parameter_id TEXT REFERENCES parameter_versions(id), value_mgdl REAL, raw_mgdl REAL, allow_rewrite INTEGER NOT NULL DEFAULT 0, FOREIGN KEY(wear_id,device_id) REFERENCES wears(id,device_id), FOREIGN KEY(parameter_id,wear_id) REFERENCES parameter_versions(id,wear_id))")
         db.execSQL("CREATE TABLE sample_aliases(alias TEXT NOT NULL, timestamp_ms INTEGER NOT NULL, sample_id TEXT NOT NULL REFERENCES samples(id), PRIMARY KEY(alias,timestamp_ms))")
         db.execSQL("CREATE TABLE sample_revisions(id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, sample_id TEXT NOT NULL REFERENCES samples(id), parameter_id TEXT REFERENCES parameter_versions(id), value_mgdl REAL, raw_mgdl REAL, revised_at INTEGER NOT NULL, reason TEXT NOT NULL)")
+        createInputs(db)
         db.execSQL("CREATE INDEX samples_wear_time ON samples(wear_id,timestamp_ms)")
         db.execSQL("CREATE INDEX samples_device_time ON samples(device_id,timestamp_ms)")
         db.execSQL("CREATE TRIGGER immutable_parameters BEFORE UPDATE ON parameter_versions BEGIN SELECT RAISE(ABORT,'immutable parameter version'); END")
@@ -72,7 +81,7 @@ class CgmProvenanceStore(context: Context, name: String = "cgm-provenance.db") :
         db.execSQL("CREATE TRIGGER immutable_sample_origin BEFORE UPDATE OF device_id,timestamp_ms,sample_index,raw_fingerprint ON samples BEGIN SELECT RAISE(ABORT,'immutable sample origin'); END")
         db.execSQL("CREATE TRIGGER immutable_sample_wear BEFORE UPDATE OF wear_id ON samples WHEN OLD.wear_id IS NOT NULL AND OLD.wear_id IS NOT NEW.wear_id BEGIN SELECT RAISE(ABORT,'sample wear already known'); END")
     }
-    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) { if (oldVersion < 2) createInputs(db) }
 
     private fun scalar(db: SQLiteDatabase, sql: String, vararg args: String): String? =
         db.rawQuery(sql, args).use { if (it.moveToFirst()) it.getString(0) else null }
@@ -115,7 +124,10 @@ class CgmProvenanceStore(context: Context, name: String = "cgm-provenance.db") :
                         db.execSQL("UPDATE wears SET end_ms=? WHERE device_id=? AND end_ms IS NULL AND start_ms<?", arrayOf<Any>(start, device, start))
                         db.insertOrThrow("wears", null, ContentValues().apply {
                             put("id", id); put("device_id", device); put("driver_key", acquisition.driverWearId)
-                            put("start_ms", start); put("evidence", "driver_live_session")
+                            put("start_ms", start)
+                            scalar(db, "SELECT MIN(start_ms) FROM wears WHERE device_id=? AND start_ms>?", device, start.toString())
+                                ?.let { put("end_ms", it.toLong()) }
+                            put("evidence", "driver_live_session")
                         })
                     }
             } else null
@@ -136,7 +148,7 @@ class CgmProvenanceStore(context: Context, name: String = "cgm-provenance.db") :
                 }, SQLiteDatabase.CONFLICT_IGNORE)
             }
             // Load the page once. BLE history pages must not perform several lookups per input.
-            data class Stored(val binding: CgmSampleBinding, val fingerprint: String, val value: Float?, val raw: Float?)
+            data class Stored(val binding: CgmSampleBinding, val index: Int, val fingerprint: String, val value: Float?, val raw: Float?)
             val previousByTime = mutableMapOf<Long, MutableMap<String, Stored>>()
             val low = samples.minOf { it.timestampMs }.toString()
             val high = samples.maxOf { it.timestampMs }.toString()
@@ -147,7 +159,7 @@ class CgmProvenanceStore(context: Context, name: String = "cgm-provenance.db") :
                     val binding = CgmSampleBinding(text("id"), text("device_id"), text("wear_id"), text("qr_id"), text("parameter_id"),
                         c.getInt(c.getColumnIndexOrThrow("allow_rewrite")) != 0)
                     previousByTime.getOrPut(c.getLong(c.getColumnIndexOrThrow("timestamp_ms"))) { linkedMapOf() }[binding.sampleId] =
-                        Stored(binding, text("raw_fingerprint"), number("value_mgdl"), number("raw_mgdl"))
+                        Stored(binding, c.getInt(c.getColumnIndexOrThrow("sample_index")), text("raw_fingerprint"), number("value_mgdl"), number("raw_mgdl"))
                 } }
             }
             load("SELECT * FROM samples WHERE device_id=? AND timestamp_ms BETWEEN ? AND ?", arrayOf(device, low, high))
@@ -166,7 +178,7 @@ class CgmProvenanceStore(context: Context, name: String = "cgm-provenance.db") :
                 val previous = old?.binding?.sampleId
                 val previousWear = old?.binding?.wearId
                 if (old != null && (old.binding.deviceId != device || (previousWear != null && previousWear != wear) ||
-                        old.fingerprint != sample.rawFingerprint)) continue
+                        old.index != sample.index || old.fingerprint != sample.rawFingerprint)) continue
                 val id = previous ?: UUID.randomUUID().toString()
                 val computed = sample.valueMgdl?.isFinite() == true && sample.rawMgdl?.isFinite() == true && wear != null
                 val previousVersion = old?.binding?.parameterVersionId
@@ -177,6 +189,9 @@ class CgmProvenanceStore(context: Context, name: String = "cgm-provenance.db") :
                     put("sample_index", sample.index); put("raw_fingerprint", sample.rawFingerprint)
                 })
                 else if (previousWear == null && wear != null) db.update("samples", ContentValues().apply { put("wear_id", wear) }, "id=?", arrayOf(id))
+                if (sample.replayInput != null) {
+                    db.execSQL("INSERT OR IGNORE INTO replay_inputs(sample_id,payload) VALUES(?,?)", arrayOf(id, sample.replayInput))
+                }
                 if (updateCalculation) {
                     val previousValue = old?.value
                     val previousRawValue = old?.raw
@@ -191,10 +206,10 @@ class CgmProvenanceStore(context: Context, name: String = "cgm-provenance.db") :
                     put("alias", alias); put("timestamp_ms", sample.timestampMs); put("sample_id", id)
                 }, SQLiteDatabase.CONFLICT_IGNORE) }
                 val currentBinding = if (updateCalculation) CgmSampleBinding(id, device, wear, qr, version, sample.allowHistoryRewrite)
-                    else old?.binding?.copy(wearId = wear ?: previousWear) ?: CgmSampleBinding(id, device, wear, null, null, false)
+                    else old?.binding?.copy(wearId = wear ?: previousWear, allowHistoryRewrite = false) ?: CgmSampleBinding(id, device, wear, null, null, false)
                 val savedValue = if (updateCalculation) sample.valueMgdl else old?.value
                 val savedRaw = if (updateCalculation) sample.rawMgdl else old?.raw
-                previousByTime.getOrPut(sample.timestampMs) { linkedMapOf() }[id] = Stored(currentBinding, sample.rawFingerprint, savedValue, savedRaw)
+                previousByTime.getOrPut(sample.timestampMs) { linkedMapOf() }[id] = Stored(currentBinding, sample.index, sample.rawFingerprint, savedValue, savedRaw)
                 if ((sample.valueMgdl == null || savedValue != null && kotlin.math.abs(savedValue - sample.valueMgdl) <= 0.001f) &&
                     (sample.rawMgdl == null || savedRaw != null && kotlin.math.abs(savedRaw - sample.rawMgdl) <= 0.001f)) result[sample.timestampMs] = currentBinding
             }
@@ -209,10 +224,32 @@ class CgmProvenanceStore(context: Context, name: String = "cgm-provenance.db") :
             if (!c.moveToFirst()) return@use null
             if (value != null && (c.isNull(6) || kotlin.math.abs(c.getFloat(6) - value) > 0.001f)) return@use null
             if (raw != null && (c.isNull(7) || kotlin.math.abs(c.getFloat(7) - raw) > 0.001f)) return@use null
-            CgmSampleBinding(c.getString(0), c.getString(1), c.getString(2), c.getString(3), c.getString(4), c.getInt(5) != 0)
+            CgmSampleBinding(c.getString(0), c.getString(1), c.getString(2), c.getString(3), c.getString(4), false)
         }
 
     @Synchronized fun ownsAlias(alias: String): Boolean = scalar(readableDatabase, "SELECT device_id FROM aliases WHERE alias=?", alias) != null
+
+    /** Read by exact device and wear. Do not scan an alias across different patches. */
+    internal fun inputs(device: String, wear: String): List<CgmInput> = readableDatabase.rawQuery(
+        """SELECT s.id,s.timestamp_ms,s.sample_index,s.raw_fingerprint,i.payload
+           FROM samples s LEFT JOIN replay_inputs i ON s.id=i.sample_id
+           WHERE s.device_id=? AND s.wear_id=? ORDER BY s.timestamp_ms""",
+        arrayOf(device, wear)
+    ).use { c -> buildList {
+        while (c.moveToNext()) add(CgmInput(c.getString(0),c.getLong(1),c.getInt(2),c.getString(3),c.getString(4)))
+    } }
+
+    internal fun sampleAliases(wear: String): Set<String> = readableDatabase.rawQuery(
+        """SELECT DISTINCT a.alias FROM samples s JOIN sample_aliases a ON s.id=a.sample_id
+           WHERE s.wear_id=?""", arrayOf(wear)
+    ).use { c -> buildSet { while (c.moveToNext()) add(c.getString(0)) } }
+
+    internal fun versions(wear: String): List<String> = readableDatabase.rawQuery(
+        """SELECT id FROM parameter_versions WHERE wear_id=? AND id IN (
+           SELECT parameter_id FROM samples WHERE wear_id=?
+           UNION SELECT r.parameter_id FROM sample_revisions r JOIN samples s ON r.sample_id=s.id WHERE s.wear_id=?
+        ) ORDER BY created_at DESC, rowid DESC""", arrayOf(wear, wear, wear)
+    ).use { c -> buildList { while (c.moveToNext()) add(c.getString(0)) } }
 
     /** Explicit foreign-wear evidence must also block replay into the live calculator. */
     @Synchronized fun hasForeignWear(alias: String, expectedWear: String, timestamps: List<Long>): Boolean =
@@ -269,7 +306,7 @@ object CgmProvenance {
         val binding = store.binding(serial, timestamp)
         if (binding?.wearId == null) "采样身份：最近采样尚无明确周期关联；旧历史保留未知"
         else "采样身份：设备 ${binding.deviceId.take(8)} · 周期 ${binding.wearId.take(8)}\n" +
-            "最近已记录参数版本：${binding.parameterVersionId?.take(12) ?: "未知"} · 采样 ${binding.sampleId.take(8)}"
+            "驱动采集参数版本：${binding.parameterVersionId?.take(12) ?: "未知"} · 采样 ${binding.sampleId.take(8)}"
     } ?: "采样身份目录暂不可用；已有历史保留"
 
     fun prepareHistory(context: Context?, serial: String, readings: List<CgmComputedReading>): List<CgmComputedReading> {

@@ -61,6 +61,8 @@ import tk.glucodata.data.journal.JournalPendingDeleteEntity
  *         (main v19, a Clone build at v20–v23, a test build at v24–v31) arrives
  *         here through the steps above, so this is the one place the tables
  *         are guaranteed rather than assumed.
+ *   v33 — nullable CGM device, wear, probe QR, parameter version and sample IDs.
+ *   v34 — explicit manual replay audit. No existing measurement is updated.
  */
 /**
  * The current schema version (plan task H5). The migration tests migrate from the
@@ -68,11 +70,12 @@ import tk.glucodata.data.journal.JournalPendingDeleteEntity
  * A version bump also needs its exported schema JSON committed — the CI schema
  * check in H1 catches that.
  */
-internal const val HISTORY_DATABASE_VERSION = 33
+internal const val HISTORY_DATABASE_VERSION = 34
 
 @Database(
     entities = [
         HistoryReading::class,
+        WearRevision::class,
         DeletedHistoryReading::class,
         ReadingUncertainty::class,
         ReadingDisplay::class,
@@ -89,6 +92,7 @@ internal const val HISTORY_DATABASE_VERSION = 33
 )
 abstract class HistoryDatabase : RoomDatabase() {
     
+    abstract fun wearHistoryDao(): WearHistoryDao
     abstract fun historyDao(): HistoryDao
     abstract fun journalDao(): JournalDao
     abstract fun readingUncertaintyDao(): ReadingUncertaintyDao
@@ -792,6 +796,17 @@ abstract class HistoryDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_33_34 = object : Migration(33, 34) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("""CREATE TABLE IF NOT EXISTS wear_revisions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, wearId TEXT NOT NULL,
+                    sampleId TEXT NOT NULL, revisedAt INTEGER NOT NULL, oldVersion TEXT NOT NULL,
+                    newVersion TEXT NOT NULL, oldValue REAL NOT NULL, oldRaw REAL NOT NULL,
+                    newValue REAL NOT NULL, newRaw REAL NOT NULL)""")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_wear_revisions_wearId_revisedAt ON wear_revisions(wearId,revisedAt)")
+            }
+        }
+
         internal val ALL_MIGRATIONS: Array<Migration> = arrayOf(
             MIGRATION_2_3,
             MIGRATION_3_4,
@@ -823,7 +838,8 @@ abstract class HistoryDatabase : RoomDatabase() {
             bridgeCloneToV30(29),
             MIGRATION_30_31,
             MIGRATION_31_32,
-            MIGRATION_32_33
+            MIGRATION_32_33,
+            MIGRATION_33_34
         )
 
         fun getInstance(context: Context): HistoryDatabase =

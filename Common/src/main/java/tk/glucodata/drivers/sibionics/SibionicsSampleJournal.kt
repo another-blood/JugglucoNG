@@ -122,6 +122,19 @@ internal class SibionicsSampleJournal(
         File(file.parentFile, "${file.name}.tmp").delete()
     }
 
+    /** Browsing old wears must never truncate, compact or update a live journal. */
+    internal fun readOnlySnapshot(): List<SibionicsSourceSample> {
+        if (file.length() % RECORD_SIZE != 0L) return emptyList()
+        val result = TreeMap<Int, SibionicsSourceSample>()
+        DataInputStream(BufferedInputStream(FileInputStream(file))).use { stream ->
+            repeat((file.length() / RECORD_SIZE).toInt()) {
+                val sample = readRecord(stream) ?: return emptyList()
+                if (isValid(sample)) result[sample.index] = sample
+            }
+        }
+        return result.values.toList()
+    }
+
     private fun ensureLoaded() {
         if (loaded) return
         loaded = true

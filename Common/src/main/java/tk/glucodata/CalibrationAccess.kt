@@ -114,6 +114,11 @@ object CalibrationAccess {
             .onFailure { Log.stack(TAG, "notifyExternalCalibrationPipelineChanged failed", it) }
     }
 
+    internal fun activeReferencesSince(serial: String, start: Long): Int {
+        val anchors = getActiveCalibrationAnchors(serial, false)
+        return (2 until anchors.size step 3).count { anchors[it].toLong() >= start }
+    }
+
     @JvmStatic
     fun getActiveCalibrationAnchors(sensorId: String?, isRawMode: Boolean = false): DoubleArray =
         runCatching { provider?.getActiveCalibrationAnchors(sensorId, isRawMode) }

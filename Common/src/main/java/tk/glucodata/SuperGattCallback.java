@@ -620,7 +620,7 @@ public abstract class SuperGattCallback extends BluetoothGattCallback {
     private static final long ROOM_MINUTE_BUCKET_MS = 60_000L;
 
     private static void storeLiveReadingInRoom(String sensorSerial, long timmsec, float autoMgdl, float rawMgdl,
-            float rate) {
+            float rate, CgmLiveInput input) {
         if (sensorSerial == null || sensorSerial.isEmpty() || timmsec <= 0L) {
             return;
         }
@@ -643,6 +643,7 @@ public abstract class SuperGattCallback extends BluetoothGattCallback {
         final float storedRaw = (Float.isFinite(rawMgdl) && rawMgdl > 0f)
                 ? rawMgdl
                 : ((Float.isFinite(matchedRaw) && matchedRaw > 0f) ? matchedRaw : 0f);
+        if (input != null && input.store(sensorSerial, storedTimestamp, storedAuto, storedRaw, rate)) return;
         HistorySyncAccess.storeCurrentReadingAsync(storedTimestamp, storedAuto, storedRaw, rate, sensorSerial);
     }
 
@@ -950,15 +951,21 @@ public abstract class SuperGattCallback extends BluetoothGattCallback {
         if (health != null) health.writeAll(sensorptr, SerialNumber);
     }
 
+    protected CgmLiveInput liveInput(long timestampMs) { return null; }
+
+    protected void handleGlucoseResult(long res, long timmsec, float raw, CgmLiveInput input) {
+        handleGlucoseResultInternal(res, timmsec, 0, raw, input);
+    }
+
     protected void handleGlucoseResult(long res, long timmsec) {
-        handleGlucoseResultInternal(res, timmsec, 0, Float.NaN);
+        handleGlucoseResultInternal(res, timmsec, 0, Float.NaN, liveInput(timmsec));
     }
 
     protected void handleGlucoseResult(long res, long timmsec, float preferredRawMgdl) {
-        handleGlucoseResultInternal(res, timmsec, 0, preferredRawMgdl);
+        handleGlucoseResultInternal(res, timmsec, 0, preferredRawMgdl, liveInput(timmsec));
     }
 
-    private void handleGlucoseResultInternal(long res, long timmsec, int retryCount, float preferredRawMgdl) {
+    private void handleGlucoseResultInternal(long res, long timmsec, int retryCount, float preferredRawMgdl, CgmLiveInput input) {
         // int glumgdl = (int) (res & 0xFFFFFFFFL);
         int glumgL = (int) (res & 0xFFFFFFFFL);
         int alarm = (int) ((res >> 48) & 0xFFL);
@@ -996,7 +1003,7 @@ public abstract class SuperGattCallback extends BluetoothGattCallback {
                     glucoseToUse = glucoseToUse / (float) mgdLmult;
                 }
                 if (liveRoomStorage) {
-                    storeLiveReadingInRoom(SerialNumber, timmsec, 0f, rawMgdl, rate);
+                    storeLiveReadingInRoom(SerialNumber, timmsec, 0f, rawMgdl, rate, input);
                 } else {
                     syncLegacyRoomHistoryAfterLive(SerialNumber, timmsec);
                 }
@@ -1025,7 +1032,7 @@ public abstract class SuperGattCallback extends BluetoothGattCallback {
                     Log.i(LOG_ID, "RAW mode: no raw value found, retrying (" + (retryCount + 1) + "/3)...");
                 }
                 Applic.scheduler.schedule(
-                        () -> handleGlucoseResultInternal(res, timmsec, retryCount + 1, preferredRawMgdl),
+                        () -> handleGlucoseResultInternal(res, timmsec, retryCount + 1, preferredRawMgdl, input),
                         200,
                         TimeUnit.MILLISECONDS);
                 return;
@@ -1067,14 +1074,14 @@ public abstract class SuperGattCallback extends BluetoothGattCallback {
                     if (doLog) {
                         Log.i(LOG_ID, "History lookup failed, retrying (" + (retryCount + 1) + "/3)...");
                     }
-                    Applic.scheduler.schedule(() -> handleGlucoseResultInternal(res, timmsec, retryCount + 1, preferredRawMgdl), 200,
+                    Applic.scheduler.schedule(() -> handleGlucoseResultInternal(res, timmsec, retryCount + 1, preferredRawMgdl, input), 200,
                             TimeUnit.MILLISECONDS);
                     return;
                 }
             }
 
             if (liveRoomStorage) {
-                storeLiveReadingInRoom(SerialNumber, timmsec, autoMgdl, rawMgdl, rate);
+                storeLiveReadingInRoom(SerialNumber, timmsec, autoMgdl, rawMgdl, rate, input);
             } else {
                 syncLegacyRoomHistoryAfterLive(SerialNumber, timmsec);
             }

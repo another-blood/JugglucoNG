@@ -227,7 +227,10 @@ object MQRegistry {
         }
         val safeName = displayName?.trim().takeUnless { it.isNullOrEmpty() }
             ?: MQConstants.DEFAULT_DISPLAY_NAME
-        val sensorId = MQConstants.deriveInitialSensorId(safeName, normalizedAddress, normalizedQr)
+        // The packaging code can change with the patch. Preserve existing Room aliases.
+        val existing = readAll(context).singleOrNull { !it.isFollower && normalizedAddress.isNotBlank() &&
+            normalizedAddress.equals(it.address, ignoreCase = true) }
+        val sensorId = existing?.sensorId ?: MQConstants.deriveInitialSensorId(safeName, normalizedAddress, normalizedQr.takeIf { normalizedAddress.isEmpty() })
 
         val updated = LinkedHashSet<SensorRecord>()
         readAll(context).forEach { existing ->
@@ -238,11 +241,7 @@ object MQRegistry {
         updated.add(SensorRecord(sensorId, normalizedAddress, safeName))
         writeAll(context, updated)
 
-        val editor = prefs(context).edit()
-        if (normalizedQr.isNotEmpty()) {
-            editor.putString("${MQConstants.PREF_QR_CONTENT_PREFIX}$sensorId", normalizedQr)
-        }
-        editor.commit()
+        if (normalizedQr.isNotEmpty()) saveQrContent(context, sensorId, normalizedQr)
 
         if (bootstrapConfig != null) {
             applyBootstrapConfig(context, sensorId, bootstrapConfig)
@@ -363,6 +362,9 @@ object MQRegistry {
             }
         }
         prefs(context).edit()
+            .remove("mq_wear_$canonical")
+            .remove("mq_applied_qr_$canonical")
+            .remove("mq_entered_$canonical")
             .remove("${MQConstants.PREF_PROTOCOL_TYPE_PREFIX}$canonical")
             .remove("${MQConstants.PREF_DEVIATION_PREFIX}$canonical")
             .remove("${MQConstants.PREF_TRANSMITTER10_PREFIX}$canonical")
@@ -579,6 +581,24 @@ object MQRegistry {
         markLocalResetPending: Boolean = false,
     ) {
         editBlocking(context) {
+            if (markLocalResetPending) {
+                val old = prefs(context)
+                val wear = old.getString("mq_wear_$sensorId", null) ?: java.util.UUID.randomUUID().toString()
+                // Preserve the previous patch privately, including pre-upgrade parameters.
+                putString("mq_archive_$wear", org.json.JSONObject()
+                    .put("qr", loadQrContent(context, sensorId))
+                    .put("sensitivity", loadSensitivity(context, sensorId).toString())
+                    .put("k", loadKValue(context, sensorId).toString()).put("b", loadBValue(context, sensorId).toString())
+                    .put("start", loadSensorStartAt(context, sensorId)).toString())
+                remove("mq_wear_$sensorId")
+                remove("mq_applied_qr_$sensorId")
+                remove("mq_entered_$sensorId")
+                remove("${MQConstants.PREF_QR_CONTENT_PREFIX}$sensorId")
+                remove("${MQConstants.PREF_SENSITIVITY_PREFIX}$sensorId")
+                remove("${MQConstants.PREF_MULTIPLIER_PREFIX}$sensorId")
+                remove("${MQConstants.PREF_PACKAGES_PREFIX}$sensorId")
+                remove("${MQConstants.PREF_ALGORITHM_VERSION_PREFIX}$sensorId")
+            }
             putLong("${MQConstants.PREF_WARMUP_STARTED_AT_PREFIX}$sensorId", 0L)
             putLong("${MQConstants.PREF_SENSOR_START_AT_PREFIX}$sensorId", 0L)
             putFloat("${MQConstants.PREF_K_VALUE_PREFIX}$sensorId", 0f)
@@ -591,6 +611,20 @@ object MQRegistry {
         }
     }
 
+    @Synchronized internal fun wearId(context: Context, id: String): String =
+        prefs(context).getString("mq_wear_$id", null) ?: java.util.UUID.randomUUID().toString().also {
+            check(prefs(context).edit().putString("mq_wear_$id", it).commit())
+        }
+
+    internal fun qrEnteredAt(context: Context, id: String) =
+        prefs(context).getLong("mq_entered_$id", 0L).takeIf { it > 0L }
+
+    internal fun appliedQr(context: Context, id: String, seed: Float): String? =
+        loadQrContent(context, id)?.takeIf { code ->
+            seed > MQConstants.ALGO_MIN_VALID_K && loadSensitivity(context, id) == seed &&
+                prefs(context).getString("mq_applied_qr_$id", null) == tk.glucodata.CgmProvenanceStore.digest(code)
+        }
+
     @JvmStatic
     fun loadQrContent(context: Context, sensorId: String): String? =
         prefs(context).getString("${MQConstants.PREF_QR_CONTENT_PREFIX}$sensorId", null)
@@ -598,6 +632,10 @@ object MQRegistry {
     @JvmStatic
     fun saveQrContent(context: Context, sensorId: String, qrCode: String?) {
         editBlocking(context) {
+            if (qrCode?.trim() != loadQrContent(context, sensorId)) {
+                putLong("mq_entered_$sensorId", System.currentTimeMillis())
+                remove("mq_applied_qr_$sensorId")
+            }
             putString(
                 "${MQConstants.PREF_QR_CONTENT_PREFIX}$sensorId",
                 qrCode?.trim()?.takeIf { it.isNotEmpty() },
@@ -767,13 +805,18 @@ object MQRegistry {
     @JvmStatic
     fun applyBootstrapConfig(context: Context, sensorId: String, fetchedConfig: MQBootstrapConfig) {
         val config = if (loadLocalResetPending(context, sensorId)) {
-            MQSessionRestorePolicy.withoutSession(fetchedConfig)
+            if (fetchedConfig.snapshotId != null) MQBootstrapConfig(protocolType = fetchedConfig.protocolType,
+                deviation = fetchedConfig.deviation, transmitter10 = fetchedConfig.transmitter10)
+            else MQSessionRestorePolicy.withoutSession(fetchedConfig)
         } else fetchedConfig
         editBlocking(context) {
             config.protocolType?.let { putInt("${MQConstants.PREF_PROTOCOL_TYPE_PREFIX}$sensorId", it) }
             config.deviation?.let { putInt("${MQConstants.PREF_DEVIATION_PREFIX}$sensorId", it) }
             config.transmitter10?.let { putInt("${MQConstants.PREF_TRANSMITTER10_PREFIX}$sensorId", it) }
-            config.sensitivity?.let { putFloat("${MQConstants.PREF_SENSITIVITY_PREFIX}$sensorId", it) }
+            config.sensitivity?.let {
+                putFloat("${MQConstants.PREF_SENSITIVITY_PREFIX}$sensorId", it)
+                putString("mq_applied_qr_$sensorId", config.qrSeedFingerprint)
+            }
             config.algorithmVersion?.let { putInt("${MQConstants.PREF_ALGORITHM_VERSION_PREFIX}$sensorId", it) }
             config.packages?.let { putInt("${MQConstants.PREF_PACKAGES_PREFIX}$sensorId", it) }
             config.multiplier?.let { putFloat("${MQConstants.PREF_MULTIPLIER_PREFIX}$sensorId", it) }

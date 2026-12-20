@@ -697,7 +697,7 @@ class HistoryRepository internal constructor(private val database: HistoryDataba
                         startTimeInclusive = bucketStart,
                         endTimeExclusive = bucketStart + SENSOR_MINUTE_BUCKET_MS,
                     )
-                    if (CgmHistoryProvenance.managed(serial) && existing.any { it.timestamp != timestamp }) return@withTransaction
+                    if ((CgmHistoryProvenance.managed(serial) || existing.any { it.cgmSampleId != null }) && existing.any { it.timestamp != timestamp }) return@withTransaction
                     val exactExisting = existing.firstOrNull { it.timestamp == timestamp }
                     deleteSensorRowsInBucketRanges(
                         sensorSerial = serial,
@@ -855,10 +855,11 @@ class HistoryRepository internal constructor(private val database: HistoryDataba
                         ).forEach { existing -> existingProvenance[existing.timestamp] = existing }
                     }
                     val managed = CgmHistoryProvenance.managed(sensorSerial)
+                    val buckets = existingProvenance.values.groupBy { it.timestamp / bucketDurationMs }
                     val safeReadings = collapsedReadings.filter { incoming ->
-                        !managed || existingProvenance.values.none {
-                            it.timestamp / bucketDurationMs == incoming.timestamp / bucketDurationMs && it.timestamp != incoming.timestamp
-                        }
+                        val previous = buckets[incoming.timestamp / bucketDurationMs].orEmpty()
+                        val protected = managed || incoming.cgmSampleId != null || previous.any { it.cgmSampleId != null }
+                        !protected || previous.none { it.timestamp != incoming.timestamp }
                     }
                     val safePlan = HistoryBucketReplacement.planForCollapsedReadings(safeReadings, bucketDurationMs)
                         ?: return@withTransaction
