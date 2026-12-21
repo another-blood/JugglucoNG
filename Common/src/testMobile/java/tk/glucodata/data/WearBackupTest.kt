@@ -186,6 +186,25 @@ class WearBackupTest {
         } }
     }
 
+    @Test fun overlappingAndGapRowsKeepTheirAnonymousSourceWithEitherSensorSelected() = runBlocking {
+        database().use { db -> catalog().use { store ->
+            fun reading(offset: Long,id: String) = HistoryReading(timestamp=start+offset,sensorSerial=id,
+                value=120f,rawValue=100f,rate=null)
+            val known=listOf(reading(0,"A"),reading(180000,"A"),reading(0,"B"),reading(180000,"B"))
+            val anonymous=listOf(reading(2000,"unknown"),reading(60000,"imported"),
+                reading(120000,HistoryRepository.IMPORTED_SENSOR_SERIAL))
+            db.historyDao().insertAll(known)
+            assertEquals(3,WearRestore.merge(db,store,null,anonymous,emptyList(),emptyList()).added)
+            val original=db.historyDao().getReadingsSince(0)
+            for (selected in listOf("A","B")) {
+                assertTrue(HistoryDisplayMerge.mergeReadings(original,selected).isNotEmpty())
+                assertEquals(3,WearRestore.merge(db,store,null,anonymous,emptyList(),emptyList()).repeated)
+                assertEquals(original,db.historyDao().getReadingsSince(0))
+            }
+            assertEquals(3,original.count { HistoryRepository.isImportedHistorySerial(it.sensorSerial) })
+        } }
+    }
+
     @Test fun actualGzipHistoryCodecAndPreflight() = runBlocking {
         ctx.getSharedPreferences("calibration_prefs",0).edit().putBoolean("calibration_sensor_enablement_migrated",true).commit()
         tk.glucodata.data.calibration.CalibrationManager.init(ctx)

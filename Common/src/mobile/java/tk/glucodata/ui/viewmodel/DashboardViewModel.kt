@@ -810,15 +810,9 @@ class DashboardViewModel(
                 ManagedCurrentSensor.set(displaySerial)
                 glucoseRepository.refreshSensorSerial(displaySerial)
             }
-            refreshData()
-        } else {
-            // Sensor already present: fold overlapping imported data into it now,
-            // then refresh. Never hijacks the live sensor.
-            viewModelScope.launch {
-                glucoseRepository.reconcileImportedIntoCurrentSensor()
-                refreshData()
-            }
         }
+        // HistoryDisplayMerge can fill a chart gap without retagging unknown readings.
+        refreshData()
     }
 
     private fun refreshStatusOnly() {
