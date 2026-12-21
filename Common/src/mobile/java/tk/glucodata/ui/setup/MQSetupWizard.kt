@@ -190,6 +190,11 @@ fun MQSetupWizard(
                                     normalizedQr != null ||
                                         accountState.hasToken ||
                                         accountState.hasCredentials
+                                val existing=MQRegistry.persistedRecords(context).singleOrNull {
+                                    it.address.equals(addressCanonical,ignoreCase=true)
+                                }
+                                val request=tk.glucodata.drivers.mq.MQWearRecovery.request(context,
+                                    existing?.sensorId ?: MQConstants.canonicalSensorId(addressCanonical))
                                 val bootstrapResult = if (shouldAttemptVendorRestore) {
                                     withContext(Dispatchers.IO) {
                                         runCatching {
@@ -200,7 +205,7 @@ fun MQSetupWizard(
                                                 authToken = accountState.authToken,
                                                 credentials = accountState.credentials,
                                                 allowContinueWearRestore = !MQRegistry.loadLocalResetPending(
-                                                    context, MQConstants.canonicalSensorId(addressCanonical),
+                                                    context, request.id,
                                                 ),
                                             )
                                             result.refreshedToken?.let { MQRegistry.saveAuthToken(context, it) }
@@ -211,6 +216,11 @@ fun MQSetupWizard(
                                     }
                                 } else {
                                     null
+                                }
+                                if (!request.current(context) || existing!=MQRegistry.persistedRecords(context)
+                                        .singleOrNull { it.address.equals(addressCanonical,ignoreCase=true) }) {
+                                    currentStep = MQSetupStep.SCAN
+                                    return@launch
                                 }
                                 val sensorId = MQRegistry.addSensor(
                                     context = context,
@@ -229,9 +239,7 @@ fun MQSetupWizard(
                                     currentStep = MQSetupStep.SCAN
                                     return@launch
                                 }
-                                withContext(Dispatchers.IO) {
-                                    tk.glucodata.drivers.mq.MQBootstrapHistory.import(sensorId, bootstrapResult?.history.orEmpty())
-                                }
+                                // The manager fetches this snapshot only after a live burst verifies its cycle.
                                 MQRegistry.connectSensor(context, sensorId)
                                 delay(2000)
                                 currentStep = MQSetupStep.SUCCESS

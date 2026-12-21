@@ -2,6 +2,7 @@ package tk.glucodata.data
 
 import android.content.Context
 import androidx.room.withTransaction
+import kotlinx.coroutines.sync.withLock
 import org.json.JSONObject
 import tk.glucodata.CgmProvenance
 import tk.glucodata.CgmProvenanceStore
@@ -10,6 +11,7 @@ import tk.glucodata.GlucoseReadingSource
 internal data class WearDetails(
     val family: String?, val start: Long?, val end: Long?,
     val versions: List<WearParameters>, val changes: List<WearRevision>,
+    val conflict: Boolean = false, val revisionCount: Int = 0,
 )
 
 internal data class WearChange(val before: HistoryReading, val after: HistoryReading)
@@ -26,6 +28,13 @@ internal class WearHistoryRepository(
 ) {
     private val dao = db.wearHistoryDao()
     suspend fun groups() = dao.groups()
+    suspend fun remove(group: WearGroup) = WearRemoval.erase(context,db,catalog,listOf(group.serial),group)
+    suspend fun pending() = dao.pending().isNotEmpty() || HistoryRestoreTask.pending(context)
+    suspend fun retryCleanup() = wearMaintenance.withLock {
+        WearRemoval.drain(context,db,catalog)
+        ExportPackageExporter.resumeHistoryLocked(context)
+    }
+
     fun families(groups: List<WearGroup>) = groups.mapNotNull { it.device }.distinct().mapNotNull { id ->
         catalog.entity("devices", id)?.getString("family")?.let { id to it }
     }.toMap()
@@ -50,11 +59,13 @@ internal class WearHistoryRepository(
                 qr?.optLong("entered_at")?.takeIf { it > 0 }, v.getString("algorithm"), config, v.getLong("created_at"))
         }
         return WearDetails(family, entry.getLong("start_ms"), entry.optLong("end_ms").takeIf { it > 0 },
-            versions, dao.revisions(wear, 20))
+            versions, dao.revisions(wear, 20), catalog.hasWindowConflict(wear), dao.revisionCount(wear))
     }
 
     suspend fun preview(group: WearGroup, versionId: String): WearPlan {
+        if (pending()) throw ReplayUnavailable("请先完成历史恢复或清理")
         val details = details(group)
+        if (details.conflict) throw ReplayUnavailable("周期边界有冲突，已暂停重算，原始记录保留")
         val start = details.start ?: throw ReplayUnavailable("历史归属未确认，只能查看")
         val wear = requireNotNull(group.wear)
         val device = requireNotNull(group.device)
@@ -104,7 +115,9 @@ internal class WearHistoryRepository(
         return WearPlan(group, versionId, rows, changes, rows.size - eligible)
     }
 
-    suspend fun apply(plan: WearPlan): Int {
+    suspend fun apply(plan: WearPlan): Int = wearMaintenance.withLock { applyLocked(plan) }
+
+    private suspend fun applyLocked(plan: WearPlan): Int {
         if (plan.changes.isEmpty()) return 0
         val stale = "记录已变化，请重新预览"
         val verified = preview(plan.group, plan.version)

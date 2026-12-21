@@ -241,10 +241,10 @@ object MQRegistry {
         updated.add(SensorRecord(sensorId, normalizedAddress, safeName))
         writeAll(context, updated)
 
-        if (normalizedQr.isNotEmpty()) saveQrContent(context, sensorId, normalizedQr)
+        if (normalizedQr.isNotEmpty() && bootstrapConfig?.snapshotId == null && bootstrapConfig?.sensorStartAtMs == null) saveQrContent(context, sensorId, normalizedQr)
 
         if (bootstrapConfig != null) {
-            applyBootstrapConfig(context, sensorId, bootstrapConfig)
+            applyBootstrapConfig(context, sensorId, bootstrapConfig, normalizedQr.takeIf { it.isNotBlank() })
         }
 
         if (connectNow) {
@@ -363,6 +363,8 @@ object MQRegistry {
         }
         prefs(context).edit()
             .remove("mq_wear_$canonical")
+            .remove("mq_confirmed_start_$canonical").remove("mq_candidate_$canonical").remove("mq_verified_burst_$canonical")
+            .putLong("mq_epoch_$canonical",MQWearRecovery.generation(context,canonical)+1)
             .remove("mq_applied_qr_$canonical")
             .remove("mq_entered_$canonical")
             .remove("${MQConstants.PREF_PROTOCOL_TYPE_PREFIX}$canonical")
@@ -591,6 +593,10 @@ object MQRegistry {
                     .put("k", loadKValue(context, sensorId).toString()).put("b", loadBValue(context, sensorId).toString())
                     .put("start", loadSensorStartAt(context, sensorId)).toString())
                 remove("mq_wear_$sensorId")
+                remove("mq_confirmed_start_$sensorId")
+                remove("mq_candidate_$sensorId")
+                remove("mq_verified_burst_$sensorId")
+                putLong("mq_epoch_$sensorId",MQWearRecovery.generation(context,sensorId)+1)
                 remove("mq_applied_qr_$sensorId")
                 remove("mq_entered_$sensorId")
                 remove("${MQConstants.PREF_QR_CONTENT_PREFIX}$sensorId")
@@ -610,11 +616,6 @@ object MQRegistry {
             putBoolean("${MQConstants.PREF_LOCAL_RESET_PENDING_PREFIX}$sensorId", markLocalResetPending)
         }
     }
-
-    @Synchronized internal fun wearId(context: Context, id: String): String =
-        prefs(context).getString("mq_wear_$id", null) ?: java.util.UUID.randomUUID().toString().also {
-            check(prefs(context).edit().putString("mq_wear_$id", it).commit())
-        }
 
     internal fun qrEnteredAt(context: Context, id: String) =
         prefs(context).getLong("mq_entered_$id", 0L).takeIf { it > 0L }
@@ -803,12 +804,19 @@ object MQRegistry {
     }
 
     @JvmStatic
-    fun applyBootstrapConfig(context: Context, sensorId: String, fetchedConfig: MQBootstrapConfig) {
+    @JvmOverloads
+    fun applyBootstrapConfig(context: Context, sensorId: String, fetchedConfig: MQBootstrapConfig, qr: String? = null) {
         val config = if (loadLocalResetPending(context, sensorId)) {
             if (fetchedConfig.snapshotId != null) MQBootstrapConfig(protocolType = fetchedConfig.protocolType,
                 deviation = fetchedConfig.deviation, transmitter10 = fetchedConfig.transmitter10)
             else MQSessionRestorePolicy.withoutSession(fetchedConfig)
+        } else if (MQWearRecovery.stage(context, sensorId, fetchedConfig, qr)) {
+            MQBootstrapConfig(protocolType = fetchedConfig.protocolType, deviation = fetchedConfig.deviation,
+                transmitter10 = fetchedConfig.transmitter10)
         } else fetchedConfig
+        if (config.snapshotId==null && config.sensorStartAtMs==null && qr!=null &&
+            config.qrSeedFingerprint==tk.glucodata.CgmProvenanceStore.digest(qr) &&
+            !MQWearRecovery.waiting(context,sensorId)) saveQrContent(context,sensorId,qr)
         editBlocking(context) {
             config.protocolType?.let { putInt("${MQConstants.PREF_PROTOCOL_TYPE_PREFIX}$sensorId", it) }
             config.deviation?.let { putInt("${MQConstants.PREF_DEVIATION_PREFIX}$sensorId", it) }

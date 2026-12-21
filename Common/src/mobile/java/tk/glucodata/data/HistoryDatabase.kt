@@ -63,6 +63,7 @@ import tk.glucodata.data.journal.JournalPendingDeleteEntity
  *         are guaranteed rather than assumed.
  *   v33 — nullable CGM device, wear, probe QR, parameter version and sample IDs.
  *   v34 — explicit manual replay audit. No existing measurement is updated.
+ *   v35 — pending metadata cleanup for explicit history removal.
  */
 /**
  * The current schema version (plan task H5). The migration tests migrate from the
@@ -70,12 +71,13 @@ import tk.glucodata.data.journal.JournalPendingDeleteEntity
  * A version bump also needs its exported schema JSON committed — the CI schema
  * check in H1 catches that.
  */
-internal const val HISTORY_DATABASE_VERSION = 34
+internal const val HISTORY_DATABASE_VERSION = 35
 
 @Database(
     entities = [
         HistoryReading::class,
         WearRevision::class,
+        WearCleanup::class,
         DeletedHistoryReading::class,
         ReadingUncertainty::class,
         ReadingDisplay::class,
@@ -807,6 +809,12 @@ abstract class HistoryDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_34_35 = object : Migration(34, 35) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("CREATE TABLE IF NOT EXISTS wear_cleanup (id TEXT NOT NULL PRIMARY KEY, targets TEXT NOT NULL)")
+            }
+        }
+
         internal val ALL_MIGRATIONS: Array<Migration> = arrayOf(
             MIGRATION_2_3,
             MIGRATION_3_4,
@@ -839,7 +847,8 @@ abstract class HistoryDatabase : RoomDatabase() {
             MIGRATION_30_31,
             MIGRATION_31_32,
             MIGRATION_32_33,
-            MIGRATION_33_34
+            MIGRATION_33_34,
+            MIGRATION_34_35
         )
 
         fun getInstance(context: Context): HistoryDatabase =

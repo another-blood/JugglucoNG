@@ -56,6 +56,30 @@ internal class WearReplay(private val context: Context, private val catalog: Cgm
         return AnytimeRegistry.decodeRawHistory(encoded).associateBy { it.glucoseId }
     }
 
+    /** v33 had fingerprints and vendor archives, before immutable replay_inputs existed. */
+    fun archivedInputs(family: String, wear: String, inputs: List<CgmInput>): Map<String, String> {
+        val missing = inputs.filter { it.payload == null }
+        if (missing.isEmpty()) return emptyMap()
+        return when (family) {
+            "anytime" -> {
+                val legacy = legacyAnytime(wear)
+                missing.mapNotNull { sample ->
+                    val r = legacy[sample.index] ?: return@mapNotNull null
+                    if (AnytimeProvenance.rawFingerprint(sample.index,r.iwNa,r.ibNa,r.temperatureC) != sample.fingerprint)
+                        return@mapNotNull null
+                    sample.id to AnytimeProvenance.encode(r)
+                }.toMap()
+            }
+            "sibionics" -> {
+                val legacy = journalMatches(wear,missing)
+                missing.mapNotNull { sample ->
+                    legacy[sample.time]?.let { sample.id to SibionicsProvenance.encode(it) }
+                }.toMap()
+            }
+            else -> emptyMap()
+        }
+    }
+
     private fun anytime(wear: String, start: Long, inputs: List<CgmInput>, version: WearParameters): Map<Long, ReplayValue> {
         val p = version.config
         val prefix = p.optString("device_prefix").ifBlank { if (p.optString("family") == "CT4") "SN87" else missing() }

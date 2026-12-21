@@ -102,6 +102,8 @@ internal fun WearHistoryScreen(close: () -> Unit) {
     var tab by remember { mutableIntStateOf(0) }
     var readings by remember { mutableStateOf(emptyList<HistoryReading>()) }
     var preview by remember { mutableStateOf<WearPlan?>(null) }
+    var confirmDelete by remember { mutableStateOf(false) }
+    var cleanupPending by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf<String?>(null) }
     fun load(block: suspend () -> Unit) {
@@ -116,6 +118,7 @@ internal fun WearHistoryScreen(close: () -> Unit) {
             } catch (e: ReplayUnavailable) {
                 message = e.reason
             } catch (_: Exception) {
+                cleanupPending = withContext(Dispatchers.IO) { runCatching { repo.pending() }.getOrDefault(true) }
                 message = "无法完成操作，请刷新后检查记录。"
             } finally {
                 busy = false
@@ -125,6 +128,7 @@ internal fun WearHistoryScreen(close: () -> Unit) {
     suspend fun refresh() {
         val all = withContext(Dispatchers.IO) { repo.groups() }
         groups = all
+        cleanupPending = withContext(Dispatchers.IO) { repo.pending() }
         labels = withContext(Dispatchers.IO) { repo.families(all) }
         val old = selected ?: return
         selected = all.firstOrNull { it.device == old.device && it.wear == old.wear &&
@@ -147,12 +151,33 @@ internal fun WearHistoryScreen(close: () -> Unit) {
     LaunchedEffect(repo) { load { refresh() } }
     val group = selected
     val info = detail
+    if (confirmDelete && group!=null && info!=null) {
+        AlertDialog(onDismissRequest = { confirmDelete=false },title = { Text("删除本次佩戴历史？") },
+            text = { Text(group.title(info.family)+" · "+group.wear?.take(8)+"\n"+
+                "${group.count} 条血糖，${info.versions.size} 个参数版本，${info.revisionCount} 条修订。\n"+
+                "将清除本周期的本地采样、重算输入和不再使用的参数。其他周期、未知记录和云端副本会保留。此操作无法撤销。") },
+            confirmButton = { TextButton(onClick = {
+                confirmDelete=false
+                load {
+                    withContext(Dispatchers.IO) { repo.remove(group) }
+                    selected=null
+                    detail=null
+                    refresh()
+                    UiRefreshBus.requestDataRefresh()
+                    message="已删除本次佩戴历史"
+                }
+            }) { Text("确认删除",color=MaterialTheme.colorScheme.error) } },
+            dismissButton = { TextButton(onClick = { confirmDelete=false }) { Text("取消") } })
+    }
     Column(Modifier.fillMaxSize().statusBarsPadding().padding(horizontal = 16.dp)) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             TextButton(onClick = ::back, enabled = !busy) { Text("返回") }
             Text("佩戴历史与校准管理", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
             TextButton(onClick = { load { refresh() } }, enabled = !busy) { Text("刷新") }
         }
+        if (cleanupPending) TextButton(onClick = {
+            load { withContext(Dispatchers.IO) { repo.retryCleanup() }; refresh() }
+        },enabled=!busy) { Text("历史恢复或清理未完成 · 重试") }
         if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
         message?.let { Text(it, Modifier.padding(vertical = 8.dp), color = MaterialTheme.colorScheme.primary) }
         if (group == null || info == null) {
@@ -185,7 +210,12 @@ internal fun WearHistoryScreen(close: () -> Unit) {
             Text(group.title(info.family) + " · " + group.count + " 条", style = MaterialTheme.typography.titleMedium)
             Note("设备 " + (group.device?.take(8) ?: "未知") + " · 周期 " + (group.wear?.take(8) ?: "未知"))
             Note(info.start?.let { "开始 " + time(it) } ?: "缺少完整归属依据，保留原始记录，仅供查看。")
-            info.end?.let { Note("下一周期开始 " + time(it)) }
+            info.end?.let { Note("周期结束 " + time(it)) }
+            if (info.conflict) Note("周期边界有冲突，已保留原始采样，暂停重算和删除。")
+            if (!info.conflict && info.end!=null && info.end<=System.currentTimeMillis())
+                TextButton(onClick={ confirmDelete=true },enabled=!busy && !cleanupPending) {
+                    Text("删除本次佩戴历史", color=MaterialTheme.colorScheme.error)
+                }
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                 listOf("采样", "校准参数", "修订记录").forEachIndexed { index, name ->
                     FilterChip(selected = index == tab, onClick = { tab = index }, label = { Text(name) })
@@ -237,7 +267,7 @@ internal fun WearHistoryScreen(close: () -> Unit) {
                                                     if (plan.changes.isEmpty()) message = "已核对，结果相同。跳过 " + plan.skipped + " 条。"
                                                     else preview = plan
                                                 }
-                                            }, enabled = !busy) { Text("预览本周期重算") }
+                                            }, enabled = !busy && !cleanupPending && !info.conflict) { Text("预览本周期重算") }
                                         }
                                     }
                                 }

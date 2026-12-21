@@ -22,9 +22,9 @@ internal object MQProvenance {
         val origin = MQSessionTiming.estimateStartMs(time, packet, MQConstants.DEFAULT_READING_INTERVAL_MINUTES)
         val verified = start > 0 && origin != null && abs(start - origin) <= 2 * interval &&
             time >= start && time - start <= MQProfileResolver.resolve().ratedLifetimeMs()
-        val wear = if (verified) MQRegistry.wearId(context, serial) else null
-        if (verified) tk.glucodata.WearCalibrationBoundary.begin(context, serial, start)
-        val qr = if (verified) MQRegistry.appliedQr(context, serial, sensitivity) else null
+        val wear = if (verified) MQWearRecovery.verifiedWear(context,serial,start) else null
+        if (wear != null) tk.glucodata.WearCalibrationBoundary.begin(context, serial, MQWearRecovery.confirmedStart(context,serial))
+        val qr = if (wear != null) MQRegistry.appliedQr(context, serial, sensitivity) else null
         val config = JSONObject().put("algorithm_revision", "mq-v1").put("algorithm_version", algorithm)
             .put("packages", packages).put("multiplier", multiplier).put("sensitivity", sensitivity)
             .put("k", result.kValue).put("b", result.bValue)
@@ -35,12 +35,12 @@ internal object MQProvenance {
             }).put("qr_ownership_confirmed", false)
         val acquisition = CgmAcquisitionContext("mq", key ?: "registered:$serial",
             if (key == null) "registered_source" else "transmitter_identity", setOfNotNull(serial, record?.sensorId),
-            wear, start.takeIf { verified }, qr, qr?.let { "VENDOR_SEED" }, MQRegistry.qrEnteredAt(context, serial),
+            wear, wear?.let { MQWearRecovery.confirmedStart(context,serial) }, qr, qr?.let { "VENDOR_SEED" }, MQRegistry.qrEnteredAt(context, serial),
             "GLUTEC", config)
         val payload = JSONObject().put("current", result.sampleCurrent.toInt()).put("init", initMinutes)
             .put("state_hash", CgmProvenanceStore.digest("$packet:$initMinutes:$previous"))
             .put("previous", previous).put("seed_k", seedK).put("seed_b", seedB).put("reference", reference)
         return CgmLiveInput(acquisition, time / 1000 * 1000, packet, fingerprint(packet, result.sampleCurrent.toInt()),
-            payload.toString(), revision && verified)
+            payload.toString(), revision && wear != null)
     }
 }

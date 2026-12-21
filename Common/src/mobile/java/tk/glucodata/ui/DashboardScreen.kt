@@ -735,7 +735,10 @@ fun DashboardScreen(
                     tk.glucodata.data.ExportPackageExporter.ImportFileType.EXPORT_PACKAGE -> {
                         tk.glucodata.data.ExportPackageExporter.importHistoryFromPackage(context, uri)
                             .onSuccess { outcome ->
-                                if (outcome == null || outcome.readings == 0) {
+                                if (outcome?.report != null) {
+                                    toast(outcome.report)
+                                    if (outcome.readings > 0) viewModel.onHistoryImported(outcome.displaySerial)
+                                } else if (outcome == null || outcome.readings == 0) {
                                     // Valid package, but it has no glucose (e.g. settings-only export)
                                     toast(context.getString(R.string.import_no_glucose))
                                 } else {

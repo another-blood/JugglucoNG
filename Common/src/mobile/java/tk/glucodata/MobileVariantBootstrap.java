@@ -24,6 +24,7 @@ public class MobileVariantBootstrap implements VariantBootstrap {
         // Re-arm the nightly backup chain from process start, not only from the
         // settings screen: a chain that died stays dead until someone re-enqueues it.
         ScheduledBackupWorker.initialize(application);
+        tk.glucodata.data.WearRemoval.resume(application);
     }
 
     @Override

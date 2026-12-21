@@ -9,7 +9,8 @@ import org.json.JSONArray
 import org.json.JSONObject
 import tk.glucodata.BuildConfig
 import tk.glucodata.GlucoseReadingSource
-import tk.glucodata.HistorySourceProvenance
+import tk.glucodata.CgmProvenance
+import kotlinx.coroutines.sync.withLock
 import tk.glucodata.data.calibration.CalibrationDatabase
 import tk.glucodata.data.calibration.CalibrationEntity
 import tk.glucodata.data.calibration.CalibrationManager
@@ -26,8 +27,7 @@ import java.util.concurrent.TimeUnit
 
 object ExportPackageExporter {
     internal const val SCHEMA = "tk.glucodata.export-package"
-    private const val SCHEMA_VERSION = 2
-    private const val SQLITE_BIND_CHUNK = 900
+    private const val SCHEMA_VERSION = 3
 
     data class ExportRequest(
         val includeSettings: Boolean,
@@ -68,7 +68,8 @@ object ExportPackageExporter {
         val restartRequired: Boolean,
         // Serial to display on the dashboard for the imported glucose (may be a
         // synthetic "imported"/"__imported_csv__" id when the file had no serial).
-        val historyDisplaySerial: String? = null
+        val historyDisplaySerial: String? = null,
+        val report: String? = null
     )
 
     data class BackupValidationSummary(
@@ -89,7 +90,8 @@ object ExportPackageExporter {
     // Result of importing only the glucose/history section.
     data class HistoryOnlyImport(
         val readings: Int,
-        val displaySerial: String?
+        val displaySerial: String?,
+        val report: String? = null
     )
 
     private data class HistoryImportSummary(
@@ -97,7 +99,8 @@ object ExportPackageExporter {
         val journalEntries: Int = 0,
         val journalFoods: Int = 0,
         val insulinPresets: Int = 0,
-        val displaySerial: String? = null
+        val displaySerial: String? = null,
+        val report: String? = null
     )
 
     suspend fun exportToUri(
@@ -195,7 +198,7 @@ object ExportPackageExporter {
             SettingsExporter.validatePayload(settings, requireJournalData = false)
         }
         val history = payload.optJSONObject("history")
-        val readings = history?.requiredArray("readings").toHistoryReadings()
+        val readings = history?.requiredArray("readings").toHistoryReadings(schemaVersion>=3)
         val journalEntries = history?.requiredArray("journalEntries").toJournalEntries()
         val insulinPresets = history?.requiredArray("journalInsulinPresets").toInsulinPresets()
         val foods = history?.requiredArray("journalFoods").toFoods()
@@ -204,6 +207,23 @@ object ExportPackageExporter {
         val deletedReadings = history?.optJSONArray("deletedReadings").toDeletedReadings()
         val pendingDeletes = history?.optJSONArray("pendingJournalDeletes").toPendingJournalDeletes()
         if (history != null) {
+            if (schemaVersion >= 3) {
+                require(history.getString("storedUnit")=="mg/dL")
+                require(sectionNames==supported.filter { payload.has(it) }.toSet())
+                val catalog = history.getJSONObject("wearCatalog")
+                WearBackup.parse(catalog, readings)
+                val counts=catalog.getJSONObject("counts")
+                for (key in listOf("journalEntries","journalInsulinPresets","journalFoods","deletedReadings","pendingJournalDeletes")) {
+                    require(history.getJSONArray(key).length()==counts.getInt(key)) { "备份记录数不符 · $key" }
+                }
+                val display = history.getJSONArray("recordedDisplays").objects().map(WearRestore::decodeDisplay)
+                require(display.size == catalog.getJSONObject("counts").getInt("displays"))
+                val owners = BackupDisplay(readings,display)
+                require(readings.mapNotNull(owners::owner).size == display.size)
+                for (row in history.getJSONArray("readings").objects())
+                    for (field in listOf("cgmDeviceId","wearSessionId","probeQrId","parameterVersionId","cgmSampleId"))
+                        require(row.has(field))
+            }
             requireFullyParsed("history readings", history.getJSONArray("readings"), readings.size)
             requireFullyParsed("journal entries", history.getJSONArray("journalEntries"), journalEntries.size)
             requireFullyParsed(
@@ -267,14 +287,16 @@ object ExportPackageExporter {
                     "Unsupported export package version: $schemaVersion"
                 }
 
-                val settingsResult = payload.optJSONObject("settings")?.let { settings ->
-                    SettingsExporter.importPayload(appContext, settings).getOrThrow()
-                }
+                validateExportPackagePayload(payload)
+                val protect = protectedDestination(appContext)
                 val historySummary = payload.optJSONObject("history")?.let { history ->
-                    importHistorySection(appContext, history)
+                    importHistorySection(appContext,history,schemaVersion,protect)
                 } ?: HistoryImportSummary()
+                val settingsResult = payload.optJSONObject("settings")?.takeUnless { protect }?.let { settings ->
+                    SettingsExporter.importPayload(appContext,settings).getOrThrow()
+                }
                 val calibrationCount = payload.optJSONObject("calibrations")?.let { calibrations ->
-                    importCalibrationSection(appContext, calibrations)
+                    importCalibrationSection(appContext, calibrations, protect || WearRestore.protectRuntime(appContext))
                 } ?: 0
 
                 ImportSummary(
@@ -285,7 +307,8 @@ object ExportPackageExporter {
                     insulinPresets = historySummary.insulinPresets,
                     calibrations = calibrationCount,
                     restartRequired = settingsResult != null,
-                    historyDisplaySerial = historySummary.displaySerial
+                    historyDisplaySerial = historySummary.displaySerial,
+                    report = historySummary.report ?: if (protect) "已保留本机设置和活动校准" else null
                 )
             }
         }
@@ -307,8 +330,9 @@ object ExportPackageExporter {
                     "Unsupported export package version: $schemaVersion"
                 }
                 val history = payload.optJSONObject("history") ?: return@runCatching null
-                val summary = importHistorySection(appContext, history)
-                HistoryOnlyImport(readings = summary.readings, displaySerial = summary.displaySerial)
+                validateExportPackagePayload(payload)
+                val summary = importHistorySection(appContext,history,schemaVersion,protectedDestination(appContext))
+                HistoryOnlyImport(summary.readings,summary.displaySerial,summary.report)
             }
         }
     }
@@ -382,13 +406,17 @@ object ExportPackageExporter {
             .put("schema", SCHEMA)
             .put("schemaVersion", SCHEMA_VERSION)
             .put("createdAtEpochMillis", System.currentTimeMillis())
-            .put("containsSensitiveData", request.includeSettings)
+            .put("containsSensitiveData", request.includeSettings || request.includeHistory)
             .put("containsHealthData", request.includeHistory || request.includeCalibrations)
             .put("app", buildAppInfo(context))
 
         if (request.includeSettings) {
             sections.put("settings")
-            root.put("settings", SettingsExporter.buildExportPayload(context, includeJournalData = false))
+            val settings=SettingsExporter.buildExportPayload(context,includeJournalData=false)
+            // An active filter, BLE registry or raw cache is never a portable session.
+            // The scoped history section stores the evidence used for offline replay.
+            SettingsExporter.excludeLiveState(settings,request.includeHistory && request.historyDays==null)
+            root.put("settings",settings)
         }
 
         val historySummary = if (request.includeHistory) {
@@ -445,7 +473,22 @@ object ExportPackageExporter {
         val startMillis = historyDays
             ?.let { endMillis - TimeUnit.DAYS.toMillis(it.coerceAtLeast(1L)) }
             ?: 0L
-        val readings = database.historyDao().getReadingsSince(startMillis)
+        val snapshot = wearMaintenance.withLock {
+            database.withTransaction {
+                check(!HistoryRestoreTask.pending(context)) { "上次历史恢复尚未完成" }
+                check(database.wearHistoryDao().pending().isEmpty()) { "上次清理未完成，暂缓备份" }
+                val first = ReadingDisplay.minuteOf(startMillis)
+                val all = database.historyDao().getReadingsSince(first)
+                val rows = all.filter { it.timestamp >= startMillis }
+                val displays = BackupDisplay(all,database.readingDisplayDao().getAllSince(first))
+                val catalog = WearBackup.snapshot(context,database,CgmProvenance.store(context),rows,startMillis,
+                    maxOf(endMillis,rows.maxOfOrNull { it.timestamp } ?: endMillis))
+                Triple(rows,displays,catalog)
+            }
+        }
+        val (readings,displays,catalog) = snapshot
+        val recorded = readings.mapNotNull(displays::owner).map(WearRestore::encodeDisplay)
+        catalog.getJSONObject("counts").put("displays",recorded.size)
         val deletedReadings = database.historyDao().getDeletedReadingsSince(startMillis)
         val journalEntries = if (startMillis > 0L) {
             database.journalDao().getEntriesBetween(startMillis, endMillis)
@@ -464,26 +507,20 @@ object ExportPackageExporter {
         val viewModeOf = ExportCalibration.viewModeResolver()
         // Readings whose displayed value was recorded export that value rather
         // than a fresh recomputation — see ReadingDisplay.
-        val sealedByKey: Map<Long, Float> = if (
-            runCatching { CalibrationManager.shouldFreezeDisplayedValues() }.getOrDefault(false)
-        ) {
-            val nowMs = System.currentTimeMillis()
-            runCatching {
-                database.readingDisplayDao().getAllSince(0L)
-                    .filter { it.isUsable && it.isSealedAt(nowMs) }
-                    .associate { sealedDisplayKey(it.timestamp) to it.displayMgdl }
-            }.getOrDefault(emptyMap())
-        } else {
-            emptyMap()
-        }
+        val freeze = runCatching { CalibrationManager.shouldFreezeDisplayedValues() }.getOrDefault(false)
         val sealedOf: (HistoryReading) -> Float? = { reading ->
-            sealedByKey[sealedDisplayKey(reading.timestamp)]
+            if (freeze) displays.sealed(reading,viewModeOf(reading.sensorSerial),endMillis) else null
         }
 
+        catalog.getJSONObject("counts").put("journalEntries",journalEntries.size)
+            .put("journalInsulinPresets",insulinPresets.size).put("journalFoods",foods.size)
+            .put("deletedReadings",deletedReadings.size).put("pendingJournalDeletes",pendingJournalDeletes.size)
         return JSONObject()
             .put("rangeStartEpochMillis", if (startMillis > 0L) startMillis else JSONObject.NULL)
             .put("rangeEndEpochMillis", endMillis)
             .put("storedUnit", "mg/dL")
+            .put("wearCatalog", catalog)
+            .put("recordedDisplays", JSONArray(recorded))
             .put(
                 "readings",
                 JSONArray().also { array ->
@@ -520,10 +557,8 @@ object ExportPackageExporter {
                     pendingJournalDeletes.forEach { array.put(it.toJson()) }
                 }
             )
-            // Raw sensor samples the Sibionics driver rebuilds its history from.
-            // Not range-limited: a rebuild needs the journal whole from idx=1, and a
-            // restore without it re-downloads the sensor's entire life over BLE.
-            .put("sensorSourceJournals", buildSensorSourceJournals(context)) to HistorySummary(
+            // A limited export must not include a whole raw journal from outside its window.
+            .put("sensorSourceJournals", if (historyDays==null) buildSensorSourceJournals(context) else JSONObject()) to HistorySummary(
             readings = readings.size,
             journalEntries = journalEntries.size,
             journalFoods = foods.size,
@@ -544,7 +579,7 @@ object ExportPackageExporter {
         return result
     }
 
-    /** Returns the number of source samples the local journals did not already hold. */
+    /** Isolated legacy journals can never seed the live BLE calculator. */
     private fun importSensorSourceJournals(context: Context, journals: JSONObject?): Int {
         if (journals == null) return 0
         var imported = 0
@@ -554,7 +589,25 @@ object ExportPackageExporter {
             val entry = journals.optJSONObject(relativePath) ?: continue
             val encoded = entry.optString("base64").takeIf { it.isNotBlank() } ?: continue
             val bytes = android.util.Base64.decode(encoded, android.util.Base64.DEFAULT)
-            imported += SibionicsSourceJournalBackup.restore(context.filesDir, relativePath, bytes)
+            require(SibionicsSourceJournalBackup.isJournalPath(relativePath))
+            // Never import another probe's index into the live journal. WearReplay consults
+            // these archives only by exact device, timestamp, index and raw fingerprint.
+            val path=File(context.filesDir,relativePath)
+            val hash=java.security.MessageDigest.getInstance("SHA-256").digest(bytes)
+                .take(12).joinToString("") { "%02x".format(it) }
+            val archive=File(path.parentFile,path.name+".wear-backup-"+hash)
+            if (!archive.exists()) {
+                val file=android.util.AtomicFile(archive)
+                val out=file.startWrite()
+                try {
+                    out.write(bytes)
+                    file.finishWrite(out)
+                } catch (error: Throwable) {
+                    file.failWrite(out)
+                    throw error
+                }
+                imported++
+            }
         }
         return imported
     }
@@ -571,7 +624,8 @@ object ExportPackageExporter {
                 ?: error("Invalid sensor journal entry: $relativePath")
             val encoded = entry.optString("base64")
             require(encoded.isNotBlank()) { "Sensor journal data is missing: $relativePath" }
-            android.util.Base64.decode(encoded, android.util.Base64.DEFAULT)
+            val bytes=android.util.Base64.decode(encoded, android.util.Base64.DEFAULT)
+            if (entry.has("byteCount")) require(entry.getLong("byteCount")==bytes.size.toLong())
         }
     }
 
@@ -626,81 +680,95 @@ object ExportPackageExporter {
             ) to rows.size
     }
 
+    internal suspend fun protectedDestination(context: Context): Boolean {
+        val db = HistoryDatabase.getInstance(context)
+        return WearRestore.protectRuntime(context) || db.historyDao().getCount()>0 ||
+            db.historyDao().getDeletedReadingsSince(0).isNotEmpty() || db.wearHistoryDao().pending().isNotEmpty() ||
+            db.journalDao().hasEntries() || HistoryRestoreTask.pending(context) ||
+            CalibrationDatabase.getInstance(context).calibrationDao().getAllSync().isNotEmpty()
+    }
+
     private suspend fun importHistorySection(
-        context: Context,
-        history: JSONObject
+        context: Context, history: JSONObject, version: Int, protect: Boolean
+    ): HistoryImportSummary = wearMaintenance.withLock {
+        resumeHistoryLocked(context)
+        check(HistoryDatabase.getInstance(context).wearHistoryDao().pending().isEmpty()) { "清理尚未完成" }
+        HistoryRestoreTask.stage(context,version,history)
+        restoreLocked(context,history,version,protect).also { HistoryRestoreTask.complete(context) }
+    }
+
+    internal suspend fun resumeHistoryLocked(context: Context) {
+        if (!HistoryRestoreTask.pending(context)) return
+        val task=HistoryRestoreTask.read(context)
+        restoreLocked(context,task.getJSONObject("history"),task.getInt("schemaVersion"),true)
+        HistoryRestoreTask.complete(context)
+    }
+
+    private suspend fun restoreLocked(
+        context: Context, history: JSONObject, version: Int, protect: Boolean
     ): HistoryImportSummary {
         val database = HistoryDatabase.getInstance(context)
-        val readings = history.optJSONArray("readings").toHistoryReadings()
+        val readings = history.getJSONArray("readings").toHistoryReadings(version>=3)
+        val catalog = if (version>=3) WearBackup.parse(history.getJSONObject("wearCatalog"),readings) else null
+        val displays = if (version>=3) history.getJSONArray("recordedDisplays").objects().map(WearRestore::decodeDisplay) else emptyList()
         val entries = history.optJSONArray("journalEntries").toJournalEntries()
         val insulinPresets = history.optJSONArray("journalInsulinPresets").toInsulinPresets()
         val foods = history.optJSONArray("journalFoods").toFoods()
         val deletedReadings = history.optJSONArray("deletedReadings").toDeletedReadings()
         val pendingJournalDeletes = history.optJSONArray("pendingJournalDeletes").toPendingJournalDeletes()
 
-        if (readings.isNotEmpty()) {
-            database.withTransaction {
-                val dao = database.historyDao()
-                val existingByKey = HashMap<Pair<String, Long>, HistoryReading>()
-                readings.groupBy(HistoryReading::sensorSerial).forEach { (serial, rows) ->
-                    rows.map(HistoryReading::timestamp).distinct().chunked(SQLITE_BIND_CHUNK)
-                        .forEach { timestamps ->
-                            dao.getSensorReadingsAtTimestamps(serial, timestamps).forEach { existing ->
-                                existingByKey[serial to existing.timestamp] = existing
-                            }
-                        }
+        val report = WearRestore.merge(database,CgmProvenance.store(context),catalog,readings,deletedReadings,displays)
+        if (!protect && !WearRestore.protectRuntime(context) && report.added>0 && catalog!=null) {
+            // Only immutable, accepted bindings can extend the software calibration boundaries.
+            val store=CgmProvenance.store(context)
+            val incoming=readings.mapNotNullTo(hashSetOf()) { it.cgmSampleId }
+            incoming.chunked(500).flatMap { database.wearHistoryDao().bySample(it) }
+                .filter { it.wearSessionId!=null }.distinctBy { it.sensorSerial to it.wearSessionId }.forEach { row ->
+                    val wear=store.entity("wears",row.wearSessionId)
+                    if (wear!=null && wear.ref("device_id")==row.cgmDeviceId && !store.hasWindowConflict(row.wearSessionId!!))
+                        tk.glucodata.WearCalibrationBoundary.begin(context,row.sensorSerial,wear.getLong("start_ms"))
                 }
-                dao.insertAll(preserveImportedHistoryProvenance(readings, existingByKey))
-            }
         }
-        if (foods.isNotEmpty()) {
-            database.journalDao().insertFoods(foods)
+        val journal = database.journalDao()
+        val addedEntries = database.withTransaction {
+            journal.insertFoodsIfAbsent(foods)
+            journal.insertPresetsIfAbsent(insulinPresets)
+            journal.insertEntriesIfAbsent(entries).count { it!=-1L }
         }
-        if (insulinPresets.isNotEmpty()) {
-            database.journalDao().insertInsulinPresets(insulinPresets)
-        }
-        if (entries.isNotEmpty()) {
-            database.journalDao().upsertEntries(entries)
-            // Written straight to the table rather than through the repository, so the wake
-            // it raises has to be raised here: a restored journal is a backlog like any
-            // other and would otherwise sit until something unrelated woke the uploader.
-            tk.glucodata.NightscoutUploadWake.afterJournalChange()
-        }
-        if (deletedReadings.isNotEmpty()) {
-            database.historyDao().insertDeletedReadings(deletedReadings)
-        }
-        if (pendingJournalDeletes.isNotEmpty()) {
+        if (addedEntries>0) tk.glucodata.NightscoutUploadWake.afterJournalChange()
+        if (!protect && pendingJournalDeletes.isNotEmpty()) {
             for (tombstone in pendingJournalDeletes) {
                 database.journalDao().enqueuePendingNightscoutDelete(tombstone)
             }
             tk.glucodata.NightscoutUploadWake.afterJournalChange()
         }
-        // Merged into the on-disk journals; a driver already running for that
-        // sensor reads the merged file on its next start.
-        importSensorSourceJournals(context, history.optJSONObject("sensorSourceJournals"))
-
-        // Serial to key the dashboard on: the newest reading's serial (already
-        // normalized to "imported" by toHistoryReadings() when the file had none).
-        val displaySerial = readings.maxByOrNull { it.timestamp }?.sensorSerial
-
+        // Never mix a prior wear's journal with a running sensor's packet index.
+        if (!protect && !WearRestore.protectRuntime(context))
+            importSensorSourceJournals(context,history.optJSONObject("sensorSourceJournals"))
+        val inputSummary = if (catalog==null) "" else {
+            val inputs = catalog.tables.getValue("replay_inputs").mapTo(hashSetOf()) { it.getString("sample_id") }
+            val groups = catalog.tables.getValue("samples").filter { !it.isNull("wear_id") }.groupBy { it.getString("wear_id") }
+            val complete = groups.values.count { samples -> samples.all { it.getString("id") in inputs } }
+            " · 包内采样输入齐全 $complete/${groups.size} 个周期，重算前仍需预览"
+        }
         return HistoryImportSummary(
-            readings = readings.size,
-            journalEntries = entries.size,
-            journalFoods = foods.size,
-            insulinPresets = insulinPresets.size,
-            displaySerial = displaySerial
+            readings = report.added, journalEntries = addedEntries, journalFoods = foods.size,
+            insulinPresets = insulinPresets.size, displaySerial = report.latest,
+            report = report.copy(protectedSettings=protect).label()+inputSummary
         )
     }
 
     private suspend fun importCalibrationSection(
-        context: Context,
-        calibrations: JSONObject
+        context: Context, calibrations: JSONObject, preserveActive: Boolean
     ): Int {
         CalibrationManager.init(context)
-        val rows = calibrations.optJSONArray("calibrations").toCalibrationEntities()
-        if (rows.isNotEmpty()) {
-            CalibrationDatabase.getInstance(context).calibrationDao().insertAll(rows)
+        val dao = CalibrationDatabase.getInstance(context).calibrationDao()
+        val known = dao.getAllSync().mapTo(hashSetOf()) { Triple(it.sensorId,it.timestamp,it.isRawMode) }
+        val rows = calibrations.optJSONArray("calibrations").toCalibrationEntities().filter {
+            !preserveActive && known.add(Triple(it.sensorId,it.timestamp,it.isRawMode))
         }
+        if (rows.isNotEmpty()) dao.insertAll(rows)
+        if (preserveActive) return 0
 
         val sensorEnablement = calibrations.optJSONArray("sensorEnablement")
         if (sensorEnablement != null) {
@@ -784,9 +852,6 @@ object ExportPackageExporter {
         return rows.size
     }
 
-    /** Mirrors HistoryRepository's display key: the minute, and nothing else. */
-    private fun sealedDisplayKey(timestamp: Long): Long = ReadingDisplay.minuteOf(timestamp)
-
     private fun HistoryReading.toJson(
         isMmol: Boolean,
         viewModeOf: (String?) -> Int,
@@ -804,6 +869,11 @@ object ExportPackageExporter {
         return JSONObject()
             .put("timestamp", timestamp)
             .put("sensorSerial", sensorSerial)
+            .nullable("cgmDeviceId",cgmDeviceId)
+            .nullable("wearSessionId",wearSessionId)
+            .nullable("probeQrId",probeQrId)
+            .nullable("parameterVersionId",parameterVersionId)
+            .nullable("cgmSampleId",cgmSampleId)
             .put("valueMgDl", value.toDouble())
             .put("rawValueMgDl", rawValue.toDouble())
             .put("calibratedValueMgDl", calibratedMgDl?.toDouble() ?: JSONObject.NULL)
@@ -884,6 +954,7 @@ object ExportPackageExporter {
             .put("sensorId", sensorId)
             .put("sensorValue", sensorValue.toDouble())
             .put("sensorValueRaw", sensorValueRaw.toDouble())
+            .put("sensorValueStock", sensorValueStock.toDouble())
             .put("userValue", userValue.toDouble())
             .put("isEnabled", isEnabled)
             .put("isRawMode", isRawMode)
@@ -906,7 +977,7 @@ object ExportPackageExporter {
             .put("lastAttemptAt", lastAttemptAt)
     }
 
-    private fun JSONArray?.toHistoryReadings(): List<HistoryReading> {
+    internal fun JSONArray?.toHistoryReadings(verifiedFormat: Boolean = false): List<HistoryReading> {
         if (this == null) return emptyList()
         return buildList {
             for (index in 0 until length()) {
@@ -915,13 +986,22 @@ object ExportPackageExporter {
                 val sensorSerial = item.optString("sensorSerial", "").ifBlank { "imported" }
                 val value = item.optDouble("valueMgDl", 0.0).toFloat()
                 val rawValue = item.optDouble("rawValueMgDl", 0.0).toFloat()
-                if (timestamp <= 0L || value <= 0f) continue
+                if (verifiedFormat) {
+                    require(!item.isNull("sensorSerial") && item.getString("sensorSerial").isNotBlank())
+                    require(item.getDouble("valueMgDl").isFinite() && item.getDouble("rawValueMgDl").isFinite())
+                    require(timestamp>0L && (value>0f || rawValue>0f))
+                } else if (timestamp <= 0L || value <= 0f) continue
                 add(
                     HistoryReading(
                         timestamp = timestamp,
                         sensorSerial = sensorSerial,
                         value = value,
                         rawValue = rawValue,
+                        cgmDeviceId = if (verifiedFormat) item.ref("cgmDeviceId") else null,
+                        wearSessionId = if (verifiedFormat) item.ref("wearSessionId") else null,
+                        probeQrId = if (verifiedFormat) item.ref("probeQrId") else null,
+                        parameterVersionId = if (verifiedFormat) item.ref("parameterVersionId") else null,
+                        cgmSampleId = if (verifiedFormat) item.ref("cgmSampleId") else null,
                         rate = item.optNullableFloat("rate"),
                         source = item.optString("source", GlucoseReadingSource.SENSOR)
                             .ifBlank { GlucoseReadingSource.SENSOR },
@@ -937,14 +1017,7 @@ object ExportPackageExporter {
         incoming: List<HistoryReading>,
         existingByKey: Map<Pair<String, Long>, HistoryReading>,
     ): List<HistoryReading> = incoming.map { reading ->
-        val existing = existingByKey[reading.sensorSerial to reading.timestamp]
-        reading.copy(
-            source = HistorySourceProvenance.stableSource(existing?.source, reading.source),
-            firstStoredAt = HistorySourceProvenance.stableFirstStoredAt(
-                existing?.firstStoredAt,
-                reading.firstStoredAt,
-            ),
-        )
+        existingByKey[reading.sensorSerial to reading.timestamp] ?: reading
     }
 
     private fun JSONArray?.toJournalEntries(): List<JournalEntryEntity> {
@@ -1064,6 +1137,7 @@ object ExportPackageExporter {
                         sensorId = item.optString("sensorId", ""),
                         sensorValue = item.optDouble("sensorValue", 0.0).toFloat(),
                         sensorValueRaw = item.optDouble("sensorValueRaw", 0.0).toFloat(),
+                        sensorValueStock = item.optDouble("sensorValueStock", 0.0).toFloat(),
                         userValue = item.optDouble("userValue", 0.0).toFloat(),
                         isEnabled = item.optBoolean("isEnabled", true),
                         isRawMode = item.optBoolean("isRawMode", false),

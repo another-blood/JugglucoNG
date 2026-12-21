@@ -560,13 +560,11 @@ class MQBleManager(
         } else {
             MQRegistry.loadAuthCredentials(context)
         }
-        if (normalizedQr != null) {
-            MQRegistry.saveQrContent(context, id, normalizedQr)
-        }
         val bleId = resolveBootstrapBleId(context, id)
         if (normalizedQr == null && bleId == null) return false
         bootstrapFetchInFlight = true
         lastBootstrapAttemptAtMs = System.currentTimeMillis()
+        val request = MQWearRecovery.request(context,id)
         val allowRestore = !localResetPending && lastObservedPacketIndex < 0
         cloudWork.post { task ->
             try {
@@ -578,7 +576,7 @@ class MQBleManager(
                     credentials = credentials,
                     allowContinueWearRestore = allowRestore,
                 )
-                task.deliver { applyBootstrapFetchResult(context, id, result, "manual") }
+                task.deliver { if (request.current(context)) applyBootstrapFetchResult(context, id, result, "manual", qrCode?.trim()?.takeIf { it.isNotEmpty() }) }
             } catch (t: Exception) {
                 Log.stack(TAG, "refreshVendorBootstrap(manual)", t)
             } finally {
@@ -1201,7 +1199,8 @@ class MQBleManager(
             ?: MQVendorIdentity.bleId(mActiveBluetoothDevice?.name)
 
     private fun importBootstrapHistory(history: List<MQBootstrapHistoryPoint>, sensorId: String): Int {
-        if (history.isEmpty() || localResetPending) return 0
+        if (history.isEmpty() || localResetPending || MQWearRecovery.waiting(Applic.app,sensorId)) return 0
+        val anchor = cloudHistoryAnchor ?: return 0
         val prepared = MQCloudHistoryTiming.prepare(
             history, cloudHistoryAnchor, System.currentTimeMillis(), profile.readingIntervalMinutes,
         )
@@ -1215,10 +1214,15 @@ class MQBleManager(
         if (prepared.estimated) {
             Log.w(TAG, "MQ history timestamps estimated from live packet=${cloudHistoryAnchor?.packetIndex}: points=${prepared.history.size}")
         }
-        val imported = MQBootstrapHistory.import(sensorId, prepared.history)
+        val interval = profile.readingIntervalMinutes * 60_000L
+        val eligible = prepared.history.filter {
+            it.packetIndex in 1..anchor.packetIndex && it.timestampMs >= sensorStartAtMs &&
+                kotlin.math.abs(it.timestampMs - it.packetIndex * interval - sensorStartAtMs) <= 2 * interval
+        }
+        val imported = MQBootstrapHistory.import(sensorId, eligible)
         if (imported > 0) {
             lastCloudHistoryBackfillTailMs = maxOf(lastCloudHistoryBackfillTailMs,
-                prepared.history.maxOf { it.timestampMs })
+                eligible.maxOf { it.timestampMs })
         }
         Log.i(TAG, "MQ history import: received=${history.size} eligible=${prepared.history.size} imported=$imported")
         return imported
@@ -1230,6 +1234,8 @@ class MQBleManager(
         snapshotIdOverride: String? = null,
     ) {
         val sensorId = SerialNumber ?: return
+        if (MQWearRecovery.waiting(context,sensorId) || localResetPending || cloudHistoryAnchor == null) return
+        val request = MQWearRecovery.request(context,sensorId)
         val snapshotId = snapshotIdOverride?.trim().orEmpty()
             .ifEmpty { MQRegistry.loadSnapshotId(context, sensorId)?.trim().orEmpty() }
             .takeIf { it.isNotEmpty() }
@@ -1281,6 +1287,8 @@ class MQBleManager(
                             Log.w(TAG, "MQ cloud history auth expired ($reason)")
                         }
                         result.history.isNotEmpty() -> {
+                            if (!request.current(context) ||
+                                MQRegistry.loadSnapshotId(context,sensorId) != snapshotId) return@deliver
                             val imported = importBootstrapHistory(result.history, sensorId)
                             Log.i(
                                 TAG,
@@ -1308,6 +1316,7 @@ class MQBleManager(
         sensorId: String,
         result: MQBootstrapFetchResult,
         reason: String,
+        enteredQr: String? = null,
     ): Boolean {
         result.refreshedToken?.let { MQRegistry.saveAuthToken(context, it) }
         lastBootstrapFailure = result.failure
@@ -1320,9 +1329,10 @@ class MQBleManager(
                 MQBootstrapConfig(protocolType = result.config.protocolType, deviation = result.config.deviation,
                     transmitter10 = result.config.transmitter10)
             } else if (suppressRestore) MQSessionRestorePolicy.withoutSession(result.config) else result.config
-            MQRegistry.applyBootstrapConfig(context, sensorId, config)
+            MQRegistry.applyBootstrapConfig(context, sensorId, config, enteredQr)
             restoreFromPersistence(context)
-            if (reason == "manual" && config.restoredKValue == null &&
+            if (reason == "manual" && config.snapshotId == null && config.sensorStartAtMs == null &&
+                !MQWearRecovery.waiting(context,sensorId) && config.restoredKValue == null &&
                 config.sensitivity?.let { hasValidSlopeSeed(it.toDouble()) } == true
             ) {
                 // Explicitly requesting vendor setup must replace an earlier locally solved slope.
@@ -1334,8 +1344,9 @@ class MQBleManager(
                 persistAlgorithmState()
                 Log.i(TAG, "MQ explicit vendor bootstrap: next sample will initialize from refreshed sensitivity")
             }
-            if (!suppressRestore) importBootstrapHistory(result.history, sensorId)
-            maybeFetchCloudHistoryBackfillAsync(context, "bootstrap-$reason", config.snapshotId)
+            if (!suppressRestore && config.snapshotId != null && config.snapshotId == MQRegistry.loadSnapshotId(context,sensorId))
+                importBootstrapHistory(result.history, sensorId)
+            maybeFetchCloudHistoryBackfillAsync(context, "bootstrap-$reason")
             if (hasUsableSlopeSeed()) {
                 lastBootstrapFailure = MQBootstrapFailure.NONE
                 lastBootstrapMessage = ""
@@ -1374,6 +1385,7 @@ class MQBleManager(
     private fun maybeEnsureCloudSessionAsync(context: Context, reason: String) {
         if (!MQRegistry.isCloudSyncEnabled(context)) return
         val sensorId = SerialNumber ?: return
+        if (MQWearRecovery.waiting(context,sensorId)) return
         val qrCode = MQRegistry.loadQrContent(context, sensorId)?.trim().orEmpty().takeIf { it.isNotEmpty() } ?: return
         val accountState = MQRegistry.loadAccountState(context)
         val account = accountState.phone.trim().takeIf { it.isNotEmpty() } ?: return
@@ -1390,6 +1402,7 @@ class MQBleManager(
         if (cloudSessionSyncInFlight || now - cloudSessionAttemptedAtMs < CLOUD_SESSION_RETRY_MS) return
         cloudSessionSyncInFlight = true
         cloudSessionAttemptedAtMs = now
+        val request = MQWearRecovery.request(context,sensorId)
         cloudWork.post { task ->
             try {
                 val token = ensureCloudSyncToken(context, accountState) ?: return@post
@@ -1402,6 +1415,7 @@ class MQBleManager(
                         qrCode = qrCode,
                     )
                     task.deliver {
+                        if (!request.current(context)) return@deliver
                         when {
                             result.alreadyMonitoring -> {
                                 lastAnnouncedCloudSnapshotId = snapshotId
@@ -1432,6 +1446,8 @@ class MQBleManager(
                     task.deliver {
                         when {
                             result.success && !result.snapshotId.isNullOrBlank() -> {
+                                if (!request.current(context) ||
+                                    !MQRegistry.loadSnapshotId(context,sensorId).isNullOrBlank()) return@deliver
                                 MQRegistry.saveSnapshotId(context, sensorId, result.snapshotId)
                                 MQRegistry.saveLastCloudReportedPacketIndex(context, sensorId, -1)
                                 lastAnnouncedCloudSnapshotId = result.snapshotId
@@ -1467,11 +1483,14 @@ class MQBleManager(
     ) {
         if (!MQRegistry.isCloudSyncEnabled(context)) return
         val sensorId = SerialNumber ?: return
+        if (MQWearRecovery.waiting(context,sensorId)) return
         val snapshotId = MQRegistry.loadSnapshotId(context, sensorId)?.trim().orEmpty().takeIf { it.isNotEmpty() } ?: return
         val accountState = MQRegistry.loadAccountState(context)
+        val request = MQWearRecovery.request(context,sensorId)
         cloudWork.post { _ ->
             try {
                 val token = ensureCloudSyncToken(context, accountState) ?: return@post
+                if (!request.current(context)) return@post
                 val bgValueMmol = referenceBgTimes10Mmol / 10.0
                 val eventResult = MQCloudClient.uploadCalibrationEvent(
                     context = context,
@@ -1483,6 +1502,7 @@ class MQBleManager(
                     referenceK = solvedK,
                     referenceB = solvedB,
                 )
+                if (!request.current(context)) return@post
                 val timeResult = MQCloudClient.uploadCalibrationTime(
                     context = context,
                     authToken = token,
@@ -1516,14 +1536,17 @@ class MQBleManager(
     ) {
         if (!MQRegistry.isCloudSyncEnabled(context)) return
         val sensorId = SerialNumber ?: return
+        if (MQWearRecovery.waiting(context,sensorId)) return
         val snapshotId = MQRegistry.loadSnapshotId(context, sensorId)?.trim().orEmpty().takeIf { it.isNotEmpty() } ?: return
         if (rec.packetIndex <= lastCloudReportedPacketIndex) return
         val accountState = MQRegistry.loadAccountState(context)
+        val request = MQWearRecovery.request(context,sensorId)
         val calculateData = buildVendorCalculateData(rec, result)
         cloudWork.post { task ->
             try {
                 if (rec.packetIndex <= lastCloudReportedPacketIndex) return@post
                 val token = ensureCloudSyncToken(context, accountState) ?: return@post
+                if (!request.current(context)) return@post
                 val upload = MQCloudClient.reportData(
                     context = context,
                     authToken = token,
@@ -1531,6 +1554,7 @@ class MQBleManager(
                     calculateDataHex = listOf(calculateData),
                 )
                 task.deliver {
+                    if (!request.current(context)) return@deliver
                     if (upload.success) {
                         lastCloudReportedPacketIndex = rec.packetIndex
                         MQRegistry.saveLastCloudReportedPacketIndex(context, sensorId, rec.packetIndex)
@@ -1575,6 +1599,7 @@ class MQBleManager(
     private fun maybeEndCloudSessionAsync(context: Context, reason: String) {
         if (!MQRegistry.isCloudSyncEnabled(context)) return
         val sensorId = SerialNumber ?: return
+        if (MQWearRecovery.waiting(context,sensorId)) return
         val snapshotId = MQRegistry.loadSnapshotId(context, sensorId)?.trim().orEmpty().takeIf { it.isNotEmpty() } ?: return
         val accountState = MQRegistry.loadAccountState(context)
         cloudWork.postCleanup {
@@ -1610,6 +1635,7 @@ class MQBleManager(
         if (qrCode == null && bleId == null) return
         bootstrapFetchInFlight = true
         lastBootstrapAttemptAtMs = now
+        val request = MQWearRecovery.request(context,id)
         val allowRestore = !localResetPending && lastObservedPacketIndex < 0
         cloudWork.post { task ->
             try {
@@ -1621,7 +1647,7 @@ class MQBleManager(
                     credentials = MQRegistry.loadAuthCredentials(context),
                     allowContinueWearRestore = allowRestore,
                 )
-                task.deliver { applyBootstrapFetchResult(context, id, result, reason) }
+                task.deliver { if (request.current(context)) applyBootstrapFetchResult(context, id, result, reason) }
             } catch (t: Throwable) {
                 Log.stack(TAG, "maybeRefreshBootstrapAsync($reason)", t)
             } finally {
@@ -1805,6 +1831,27 @@ class MQBleManager(
         }
         val nowMs = System.currentTimeMillis()
         val newestPacket = records.filter { it.marker == MQConstants.BG_RECORD_MARKER }.maxOfOrNull { it.packetIndex }
+        if (newestPacket != null && MQWearRecovery.waiting(Applic.app,SerialNumber)) {
+            when (MQWearRecovery.observe(Applic.app,SerialNumber,newestPacket,nowMs,frame.payload)) {
+                MQWearRecovery.Decision.WAIT -> {
+                    writeFrame(MagicAck.bgData00.copyOf(), "confirmBgData(pending wear)")
+                    return
+                }
+                MQWearRecovery.Decision.ADOPT -> {
+                    cloudWork.invalidate()
+                    bootstrapFetchInFlight = false
+                    cloudHistoryBackfillInFlight = false
+                    cloudSessionSyncInFlight = false
+                    cloudHistoryBackfillAttemptedAtMs = 0L
+                    lastCloudHistoryBackfillTailMs = 0L
+                    lastAnnouncedCloudSnapshotId = ""
+                    clearVolatileSessionState()
+                    restoreFromPersistence(Applic.app)
+                    sensorstartmsec = sensorStartAtMs
+                }
+                MQWearRecovery.Decision.CONTINUE -> Unit
+            }
+        }
         val reconciledStart = newestPacket?.let {
             MQSessionTiming.reconcileStartMs(sensorStartAtMs, nowMs, it, profile.readingIntervalMinutes)
         } ?: sensorStartAtMs
@@ -1821,6 +1868,8 @@ class MQBleManager(
         ensureNativeDataptr(SerialNumber)
         Applic.app?.let { maybeEnsureCloudSessionAsync(it, "bg-data") }
         Applic.app?.let { maybeFetchCloudHistoryBackfillAsync(it, "bg-data") }
+        val verified=MQWearRecovery.verifiedBurst(Applic.app,SerialNumber)
+        if (verified.isNotEmpty()) queuePendingBgBurst(verified,nowMs)
         queuePendingBgBurst(records, nowMs)
         writeFrame(MagicAck.bgData00.copyOf(), "confirmBgData(magic)")
     }
@@ -1848,6 +1897,7 @@ class MQBleManager(
             newest.record.packetIndex >= lastPacketIndex
         ) {
             cloudHistoryAnchor = MQCloudHistoryTiming.Anchor(newest.record.packetIndex, newest.receivedAtMs)
+            Applic.app?.let { maybeFetchCloudHistoryBackfillAsync(it, "bg-data") }
             val deferred = deferredCloudHistory
             deferredCloudHistory = null
             val context = Applic.app
@@ -1865,6 +1915,7 @@ class MQBleManager(
             anchorPacketIndex = newest.record.packetIndex,
             anchorMs = newest.receivedAtMs,
         )
+        MQWearRecovery.finishBurst(Applic.app,SerialNumber,lastPacketIndex)
     }
 
     private fun processBgRecords(

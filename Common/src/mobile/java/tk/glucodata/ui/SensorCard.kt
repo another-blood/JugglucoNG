@@ -698,7 +698,11 @@ fun SensorCard(
                 }
             )
         } else {
-            // Legacy sensors: destructive terminate
+            // Never permit a whole-device wipe when an alias belongs to multiple devices.
+            val preview by produceState<Result<String>?>(null,sensor.serial,removeHistoryChecked) {
+                value = null
+                if (removeHistoryChecked) value=runCatching { viewModel.historyDeletionPreview(sensor.serial) }
+            }
             AlertDialog(
                 onDismissRequest = {
                     showTerminateDialog = false
@@ -716,10 +720,13 @@ fun SensorCard(
                             )
                             Text(stringResource(R.string.remove_sensor_history))
                         }
+                        if (removeHistoryChecked) Text(preview?.getOrElse {
+                            "无法确认设备归属，已暂停删除。可在佩戴历史中按周期查看。"
+                        } ?: "正在核对本地历史…",style=MaterialTheme.typography.bodySmall)
                     }
                 },
                 confirmButton = {
-                    TextButton(onClick = {
+                    TextButton(enabled = !removeHistoryChecked || preview?.isSuccess==true, onClick = {
                         val removed = viewModel.terminateSensor(sensor.serial, removeHistoryChecked)
                         showTerminateDialog = false
                         removeHistoryChecked = false

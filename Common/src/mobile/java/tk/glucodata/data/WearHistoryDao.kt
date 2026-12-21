@@ -11,6 +11,9 @@ data class WearRevision(
     val oldValue: Float, val oldRaw: Float, val newValue: Float, val newRaw: Float,
 )
 
+@Entity(tableName = "wear_cleanup")
+data class WearCleanup(@PrimaryKey val id: String, val targets: String)
+
 data class WearGroup(
     val device: String?, val wear: String?, val serial: String, val count: Int,
     val firstMs: Long, val lastMs: Long, val versions: Int,
@@ -18,6 +21,44 @@ data class WearGroup(
 
 @Dao
 interface WearHistoryDao {
+    @Query("SELECT * FROM wear_revisions WHERE sampleId IN (:ids) ORDER BY id")
+    suspend fun revisionsFor(ids: List<String>): List<WearRevision>
+
+    @Query("SELECT * FROM history_readings WHERE cgmSampleId IN (:ids)")
+    suspend fun bySample(ids: List<String>): List<HistoryReading>
+
+    @Query("DELETE FROM wear_revisions WHERE sampleId IN (:ids)")
+    suspend fun deleteRevisions(ids: List<String>)
+
+    @Query("DELETE FROM wear_revisions WHERE wearId=:id")
+    suspend fun deleteWearRevisions(id: String)
+
+    @Query("DELETE FROM history_readings WHERE id IN (:ids)")
+    suspend fun remove(ids: List<Long>)
+
+    @Query("SELECT COUNT(*) FROM wear_revisions WHERE wearId=:id")
+    suspend fun revisionCount(id: String): Int
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun enqueue(task: WearCleanup)
+
+    // A multi-year deletion can exceed Android's CursorWindow. List keys only and
+    // fetch the frozen JSON in bounded character segments when actually draining.
+    @Query("SELECT id FROM wear_cleanup ORDER BY rowid")
+    suspend fun pending(): List<String>
+
+    @Query("SELECT substr(targets,:offset,100000) FROM wear_cleanup WHERE id=:id")
+    suspend fun segment(id: String, offset: Int): String?
+
+    @Query("SELECT * FROM history_readings WHERE cgmDeviceId=:device")
+    suspend fun byDevice(device: String): List<HistoryReading>
+
+    @Query("DELETE FROM wear_cleanup WHERE id=:id")
+    suspend fun complete(id: String)
+
+    @Query("SELECT * FROM history_readings WHERE sensorSerial IN (:names)")
+    suspend fun bySerial(names: List<String>): List<HistoryReading>
+
     // Proven wears survive alias renames. A legacy source remains a separate, read-only group.
     @Query("""SELECT cgmDeviceId AS device,wearSessionId AS wear,MIN(sensorSerial) AS serial,
         COUNT(*) AS count,MIN(timestamp) AS firstMs,MAX(timestamp) AS lastMs,

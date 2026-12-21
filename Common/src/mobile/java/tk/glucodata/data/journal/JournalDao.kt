@@ -9,6 +9,19 @@ import kotlinx.coroutines.flow.Flow
 
 @Dao
 interface JournalDao {
+    @Query("SELECT EXISTS(SELECT 1 FROM journal_entries)")
+    suspend fun hasEntries(): Boolean
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertTombstonesIfAbsent(entries: List<CloneJournalTombstoneEntity>)
+
+    @androidx.room.Insert(onConflict = androidx.room.OnConflictStrategy.IGNORE)
+    suspend fun insertEntriesIfAbsent(entries: List<JournalEntryEntity>): List<Long>
+    @androidx.room.Insert(onConflict = androidx.room.OnConflictStrategy.IGNORE)
+    suspend fun insertPresetsIfAbsent(entries: List<JournalInsulinPresetEntity>)
+    @androidx.room.Insert(onConflict = androidx.room.OnConflictStrategy.IGNORE)
+    suspend fun insertFoodsIfAbsent(entries: List<JournalFoodEntity>)
+
     @Query("SELECT * FROM journal_entries ORDER BY timestamp DESC, id DESC")
     fun observeEntries(): Flow<List<JournalEntryEntity>>
 

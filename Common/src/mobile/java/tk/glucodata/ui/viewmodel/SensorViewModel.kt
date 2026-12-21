@@ -849,17 +849,6 @@ class SensorViewModel : ViewModel() {
         }
     }
 
-    private fun deleteStoredHistory(serial: String) {
-        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
-            try {
-                tk.glucodata.data.HistoryRepository().deleteAllHistoryForSensor(serial)
-                UiRefreshBus.requestDataRefresh()
-            } catch (t: Throwable) {
-                android.util.Log.e("SensorViewModel", "deleteStoredHistory($serial) failed: ${t.message}", t)
-            }
-        }
-    }
-
     private fun forceDeleteSensorDirectory(serial: String) {
         if (serial.isEmpty()) {
             android.util.Log.w("SensorViewModel", "forceDeleteSensorDirectory called with empty serial")
@@ -940,7 +929,17 @@ class SensorViewModel : ViewModel() {
 
     // A sensor leaves the UI only after its durable source of truth has been removed. Bluetooth
     // transport shutdown is best-effort and cannot skip or masquerade as native termination.
+    private fun historyNames(serial: String) = tk.glucodata.data.HistoryRepository.historyDeletionTargets(
+            serial,SensorIdentity.resolveRoomQuerySensorIds(serial).toList(),
+            SensorIdentity.resolveNativeHistorySensorNames(serial).toList())
+
+    suspend fun historyDeletionPreview(serial: String) = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+        tk.glucodata.data.WearRemoval.preview(Applic.app,historyNames(serial))
+    }
+
     fun terminateSensor(serial: String, wipeData: Boolean = false): Boolean {
+        // Resolve storage aliases before removing the driver's registry record.
+        val historyNames = if (wipeData) historyNames(serial) else emptyList()
         var removed = false
         val gatt = findGatt(serial)
         if (gatt != null) {
@@ -1032,7 +1031,7 @@ class SensorViewModel : ViewModel() {
         // without this the checkbox only ever cleared native counters.
         if (removed && wipeData) {
             forceDeleteSensorDirectory(serial)
-            deleteStoredHistory(serial)
+            tk.glucodata.data.WearRemoval.request(tk.glucodata.Applic.app,historyNames)
         }
 
         refreshSensorsWithDeviceSync()
@@ -1503,9 +1502,7 @@ class SensorViewModel : ViewModel() {
             val record = MQRegistry.findRecord(context, serial) ?: return@launch
             val normalizedQr = qrCode?.trim().orEmpty().takeIf { it.isNotEmpty() }
                 ?: MQRegistry.loadQrContent(context, record.sensorId)
-            if (normalizedQr != null) {
-                MQRegistry.saveQrContent(context, record.sensorId, normalizedQr)
-            }
+            val request=tk.glucodata.drivers.mq.MQWearRecovery.request(context,record.sensorId)
             val accountState = MQRegistry.loadAccountState(context)
             val result = MQBootstrapClient.fetchBestEffort(
                 context = context,
@@ -1515,9 +1512,11 @@ class SensorViewModel : ViewModel() {
                 credentials = accountState.credentials,
                 allowContinueWearRestore = !MQRegistry.loadLocalResetPending(context, record.sensorId),
             )
+            if (!request.current(context) || MQRegistry.findRecord(context,serial)!=record) return@launch
             result.refreshedToken?.let { MQRegistry.saveAuthToken(context, it) }
-            result.config?.let { MQRegistry.applyBootstrapConfig(context, record.sensorId, it) }
-            tk.glucodata.drivers.mq.MQBootstrapHistory.import(record.sensorId, result.history)
+            result.config?.let { MQRegistry.applyBootstrapConfig(context,record.sensorId,it,
+                qrCode?.trim()?.takeIf { it.isNotEmpty() }) }
+            // Disconnected devices have no live packet anchor. The manager fetches history on verification.
             android.util.Log.i("SensorVM", "MQ refreshVendorBootstrap($serial) fallback result: ${result.config != null}")
             refreshSensors()
         }

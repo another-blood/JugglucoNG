@@ -1,6 +1,7 @@
 package tk.glucodata.data
 
 import android.content.Context
+import androidx.room.withTransaction
 import android.net.Uri
 import android.util.Base64
 import android.util.Log
@@ -37,7 +38,8 @@ object SettingsExporter {
         val nativeFiles: Int,
         val journalEntries: Int = 0,
         val journalInsulinPresets: Int = 0,
-        val journalFoods: Int = 0
+        val journalFoods: Int = 0,
+        val protectedSettings: Boolean = false
     )
 
     internal data class ValidationSummary(
@@ -95,7 +97,7 @@ object SettingsExporter {
         return withContext(Dispatchers.IO) {
             runCatching {
                 val payload = readPayload(appContext, uri)
-                importPayloadUnchecked(appContext, payload)
+                importPayloadUnchecked(appContext, payload, ExportPackageExporter.protectedDestination(appContext))
             }.onFailure {
                 Log.e(TAG, "Settings import failed", it)
             }
@@ -106,7 +108,7 @@ object SettingsExporter {
         val appContext = context.applicationContext
         return withContext(Dispatchers.IO) {
             runCatching {
-                importPayloadUnchecked(appContext, payload)
+                importPayloadUnchecked(appContext, payload, WearRestore.protectRuntime(appContext))
             }.onFailure {
                 Log.e(TAG, "Settings import failed", it)
             }
@@ -127,6 +129,7 @@ object SettingsExporter {
             ?: error("Settings preferences are missing")
         var preferenceValueCount = 0
         exportedPreferences.keySet().forEach { name ->
+            require(name.isNotBlank() && !name.contains('/') && !name.contains('\\'))
             val entry = exportedPreferences.optJSONObject(name)
                 ?: error("Invalid shared preferences file: $name")
             val values = entry.optJSONObject("values")
@@ -181,19 +184,15 @@ object SettingsExporter {
 
     private suspend fun importPayloadUnchecked(
         context: Context,
-        payload: JSONObject
+        payload: JSONObject,
+        protect: Boolean
     ): ImportSummary {
-        require(payload.optString("schema") == SCHEMA) { "Unsupported settings export" }
-        val schemaVersion = payload.optInt("schemaVersion", 0)
-        require(schemaVersion in 1..SCHEMA_VERSION) {
-            "Unsupported settings export version: $schemaVersion"
-        }
-
-        val preferencesSummary = importSharedPreferences(
+        validatePayload(payload, requireJournalData = false)
+        val preferencesSummary = if (protect) 0 to 0 else importSharedPreferences(
             context,
             payload.optJSONObject("sharedPreferences") ?: JSONObject()
         )
-        val nativeFileCount = importNativeSettingsFiles(
+        val nativeFileCount = if (protect) 0 else importNativeSettingsFiles(
             context,
             payload.optJSONObject("nativeSettingsFiles") ?: JSONObject()
         )
@@ -208,7 +207,8 @@ object SettingsExporter {
             nativeFiles = nativeFileCount,
             journalEntries = journalSummary.entries,
             journalInsulinPresets = journalSummary.insulinPresets,
-            journalFoods = journalSummary.foods
+            journalFoods = journalSummary.foods,
+            protectedSettings = protect
         )
     }
 
@@ -270,29 +270,38 @@ object SettingsExporter {
         return result
     }
 
+    private fun runtimeKey(key: String) =
+        listOf("anytime_","sibionics_","mq_","aidex_").any { key.startsWith(it) }
+
+    private fun archived(key: String) = key.contains("_archive_") || key.startsWith("anytime_qr_revision_")
+
+    internal fun excludeLiveState(payload: JSONObject,includeArchives: Boolean) {
+        val values=payload.optJSONObject("sharedPreferences")?.optJSONObject("tk.glucodata_preferences")
+            ?.optJSONObject("values") ?: return
+        for (key in values.keySet()) if (runtimeKey(key) && !(includeArchives && archived(key))) values.remove(key)
+    }
+
     private fun importSharedPreferences(
         context: Context,
         exportedPreferences: JSONObject
     ): Pair<Int, Int> {
         val importedNames = exportedPreferences.keySet()
-        discoverSharedPreferenceNames(context)
-            .filterNot { it in importedNames }
-            .forEach { name ->
-                context.getSharedPreferences(name, Context.MODE_PRIVATE)
-                    .edit()
-                    .clear()
-                    .commit()
-            }
-
         var importedValueCount = 0
         importedNames.sorted().forEach { name ->
             val entry = exportedPreferences.optJSONObject(name) ?: return@forEach
             val values = entry.optJSONObject("values") ?: JSONObject()
-            val editor = context.getSharedPreferences(name, Context.MODE_PRIVATE)
-                .edit()
-                .clear()
-
-            values.keySet().sorted().forEach { key ->
+            val editor = context.getSharedPreferences(name, Context.MODE_PRIVATE).edit()
+            // A backup is not proof that a particular patch is still attached. The
+            // archived evidence lives in the catalog. Reconnect through the driver.
+            values.keySet().sorted().forEach value@{ key ->
+                if (name=="tk.glucodata_preferences" && runtimeKey(key) && !archived(key)) return@value
+                if (name=="wear_calibration_boundaries") {
+                    val starts=context.getSharedPreferences(name,Context.MODE_PRIVATE).getString(key,"").orEmpty()
+                    val saved=values.getJSONObject(key).optString("value")
+                    val merged=(starts+","+saved).split(',').mapNotNull(String::toLongOrNull).filter { it>0 }
+                    editor.putString(key,merged.distinct().sorted().joinToString(","))
+                    return@value
+                }
                 putPreferenceValue(editor, key, values.getJSONObject(key))
                 importedValueCount++
             }
@@ -476,26 +485,14 @@ object SettingsExporter {
         val cloneTombstones = journalData.optJSONArray("cloneTombstones").toCloneTombstones()
         val journalDao = HistoryDatabase.getInstance(context).journalDao()
 
-        journalDao.deleteAllEntries()
-        journalDao.deleteAllInsulinPresets()
-        journalDao.deleteAllCloneJournalTombstones()
-        if (hasFoods) {
-            journalDao.deleteAllFoods()
-            if (foods.isNotEmpty()) {
-                journalDao.insertFoods(foods)
-            }
-        }
-        if (insulinPresets.isNotEmpty()) {
-            journalDao.insertInsulinPresets(insulinPresets)
-        }
-        if (entries.isNotEmpty()) {
-            journalDao.upsertEntries(entries)
-        }
-        if (cloneTombstones.isNotEmpty()) {
-            journalDao.upsertCloneJournalTombstones(cloneTombstones)
+        val added=HistoryDatabase.getInstance(context).withTransaction {
+            if (hasFoods) journalDao.insertFoodsIfAbsent(foods)
+            journalDao.insertPresetsIfAbsent(insulinPresets)
+            journalDao.insertTombstonesIfAbsent(cloneTombstones)
+            journalDao.insertEntriesIfAbsent(entries).count { it!=-1L }
         }
         return JournalImportSummary(
-            entries = entries.size,
+            entries = added,
             insulinPresets = insulinPresets.size,
             foods = if (hasFoods) foods.size else 0
         )
@@ -716,14 +713,6 @@ object SettingsExporter {
             ?: error("Could not open import source")
         val text = ExportPackageCodec.readUtf8(inputStream)
         return JSONObject(text)
-    }
-
-    private fun discoverSharedPreferenceNames(context: Context): Set<String> {
-        val prefsDir = File(context.applicationInfo.dataDir, "shared_prefs")
-        return prefsDir
-            .listFiles { file -> file.isFile && file.extension == "xml" }
-            ?.mapTo(mutableSetOf()) { it.name.removeSuffix(".xml") }
-            .orEmpty()
     }
 
     private fun JSONObject.keySet(): Set<String> {

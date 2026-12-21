@@ -84,6 +84,18 @@ class HistoryMigrationTest {
     }
 
     @Test
+    fun v34KeepsRecalculationHistoryAndStartsWithoutPendingRemovals() {
+        val name="preserve-v34.db"
+        helper.createDatabase(name,34).use { db ->
+            db.execSQL("INSERT INTO wear_revisions(wearId,sampleId,revisedAt,oldVersion,newVersion,oldValue,oldRaw,newValue,newRaw) VALUES('w','s',123,'a','b',120,99,119,98)")
+        }
+        helper.runMigrationsAndValidate(name,HISTORY_DATABASE_VERSION,true,*HistoryDatabase.ALL_MIGRATIONS).use { db ->
+            db.query("SELECT * FROM wear_revisions WHERE wearId='w' AND sampleId='s' AND newVersion='b' AND newValue=119").use { assertEquals(1,it.count) }
+            db.query("SELECT * FROM wear_cleanup").use { assertEquals(0,it.count) }
+        }
+    }
+
+    @Test
     fun v33KeepsExistingSampleAndParameterBindingsAndDoesNotCreateARevision() {
         val name = "bound-v33.db"
         helper.createDatabase(name, 33).use { db ->

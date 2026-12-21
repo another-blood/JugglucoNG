@@ -56,7 +56,7 @@ data class CgmSampleEvidence(val acquisition: CgmAcquisitionContext, val sample:
  * Room keeps nullable references to this catalog. No timestamp-only legacy inference.
  */
 class CgmProvenanceStore(context: Context, name: String = "cgm-provenance.db") :
-    SQLiteOpenHelper(context, name, null, 2) {
+    SQLiteOpenHelper(context, name, null, 3) {
     init { setWriteAheadLoggingEnabled(true) }
     override fun onConfigure(db: SQLiteDatabase) { db.setForeignKeyConstraintsEnabled(true) }
     private fun createInputs(db: SQLiteDatabase) {
@@ -80,8 +80,14 @@ class CgmProvenanceStore(context: Context, name: String = "cgm-provenance.db") :
         db.execSQL("CREATE TRIGGER immutable_wear_origin BEFORE UPDATE OF device_id,driver_key,start_ms ON wears BEGIN SELECT RAISE(ABORT,'immutable wear origin'); END")
         db.execSQL("CREATE TRIGGER immutable_sample_origin BEFORE UPDATE OF device_id,timestamp_ms,sample_index,raw_fingerprint ON samples BEGIN SELECT RAISE(ABORT,'immutable sample origin'); END")
         db.execSQL("CREATE TRIGGER immutable_sample_wear BEFORE UPDATE OF wear_id ON samples WHEN OLD.wear_id IS NOT NULL AND OLD.wear_id IS NOT NEW.wear_id BEGIN SELECT RAISE(ABORT,'sample wear already known'); END")
+        WearWindows.install(db)
     }
-    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) { if (oldVersion < 2) createInputs(db) }
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        if (oldVersion < 2) createInputs(db)
+        if (oldVersion < 3) WearWindows.install(db)
+    }
+
+    fun hasWindowConflict(wear: String) = WearWindows.conflict(readableDatabase, wear)
 
     private fun scalar(db: SQLiteDatabase, sql: String, vararg args: String): String? =
         db.rawQuery(sql, args).use { if (it.moveToFirst()) it.getString(0) else null }
@@ -92,6 +98,8 @@ class CgmProvenanceStore(context: Context, name: String = "cgm-provenance.db") :
         if (samples.isEmpty() || acquisition.aliases.isEmpty()) return emptyMap()
         require(acquisition.family.isNotBlank() && acquisition.deviceKey.isNotBlank())
         val db = writableDatabase
+        if (acquisition.driverWearId?.let { scalar(db, "SELECT id FROM forgotten_wears WHERE id=?", it) } != null)
+            return emptyMap()
         val now = System.currentTimeMillis()
         val result = LinkedHashMap<Long, CgmSampleBinding>()
         db.beginTransaction()
@@ -121,16 +129,19 @@ class CgmProvenanceStore(context: Context, name: String = "cgm-provenance.db") :
                 scalar(db, "SELECT id FROM wears WHERE device_id=? AND driver_key=?", device, acquisition.driverWearId)
                     ?: acquisition.driverWearId.also { id ->
                         // A later proven physical wear closes earlier open ones. QR changes do not.
-                        db.execSQL("UPDATE wears SET end_ms=? WHERE device_id=? AND end_ms IS NULL AND start_ms<?", arrayOf<Any>(start, device, start))
                         db.insertOrThrow("wears", null, ContentValues().apply {
                             put("id", id); put("device_id", device); put("driver_key", acquisition.driverWearId)
                             put("start_ms", start)
-                            scalar(db, "SELECT MIN(start_ms) FROM wears WHERE device_id=? AND start_ms>?", device, start.toString())
-                                ?.let { put("end_ms", it.toLong()) }
                             put("evidence", "driver_live_session")
                         })
+                        WearWindows.closeOverlaps(db, device)
                     }
             } else null
+            if (wear != null && scalar(db, "SELECT id FROM wears WHERE device_id=? AND id<>? AND start_ms=?",
+                    device, wear, start.toString()) != null) {
+                db.setTransactionSuccessful()
+                return emptyMap()
+            }
             val qr = acquisition.qr?.takeIf { it.isNotBlank() }?.takeIf { wear != null }?.let { raw ->
                 digest("${acquisition.family}\u0000$raw").also { id ->
                     db.insertWithOnConflict("probe_qrs", null, ContentValues().apply {
@@ -166,11 +177,13 @@ class CgmProvenanceStore(context: Context, name: String = "cgm-provenance.db") :
             val marks = acquisition.aliases.joinToString(",") { "?" }
             load("SELECT s.* FROM sample_aliases a JOIN samples s ON s.id=a.sample_id WHERE a.alias IN ($marks) AND a.timestamp_ms BETWEEN ? AND ?",
                 (acquisition.aliases.toList() + listOf(low, high)).toTypedArray())
+            val unsafeRevision = wear != null && samples.any { it.allowHistoryRewrite } && hasWindowConflict(wear)
             val wearWindow = wear?.let { id -> db.rawQuery("SELECT start_ms,end_ms FROM wears WHERE id=?", arrayOf(id)).use {
                 if (!it.moveToFirst()) null else it.getLong(0) to if (it.isNull(1)) Long.MAX_VALUE else it.getLong(1)
             } }
             for (sample in samples) {
                 if (sample.timestampMs <= 0 || sample.index < 0) continue
+                if (sample.allowHistoryRewrite && unsafeRevision) continue
                 if (wearWindow != null && (sample.timestampMs < wearWindow.first || sample.timestampMs >= wearWindow.second)) continue
                 val previousRows = previousByTime[sample.timestampMs].orEmpty()
                 if (previousRows.size > 1) continue

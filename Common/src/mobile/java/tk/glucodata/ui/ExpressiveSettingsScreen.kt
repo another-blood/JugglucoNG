@@ -938,9 +938,11 @@ fun ExpressiveSettingsScreen(
         )
     }
     pendingSettingsImportUri?.let { uri ->
+        val preview=backupPreview(uri)
         ConfirmActionDialog(
             title = stringResource(R.string.settings_import_confirm_title),
-            message = stringResource(R.string.settings_import_confirm_message),
+            message = preview.first,
+            confirmEnabled = preview.second,
             icon = Icons.Default.Settings,
             onConfirm = {
                 pendingSettingsImportUri = null
@@ -950,10 +952,11 @@ fun ExpressiveSettingsScreen(
                         if (result.isSuccess) {
                             Toast.makeText(
                                 context,
-                                context.getString(R.string.settings_import_successful),
+                                if (result.getOrThrow().protectedSettings) "保留本机设置和校准，日志仅补缺"
+                                else context.getString(R.string.settings_import_successful),
                                 Toast.LENGTH_LONG
                             ).show()
-                            context.findActivity()?.fullRestart()
+                            if (!result.getOrThrow().protectedSettings) context.findActivity()?.fullRestart()
                         } else {
                             Toast.makeText(
                                 context,
@@ -972,9 +975,11 @@ fun ExpressiveSettingsScreen(
         )
     }
     pendingExportPackageImportUri?.let { uri ->
+        val preview=backupPreview(uri)
         ConfirmActionDialog(
             title = stringResource(R.string.import_data_settings),
-            message = stringResource(R.string.settings_import_confirm_message),
+            message = preview.first,
+            confirmEnabled = preview.second,
             icon = Icons.Default.FolderOpen,
             onConfirm = {
                 pendingExportPackageImportUri = null
@@ -985,7 +990,7 @@ fun ExpressiveSettingsScreen(
                             val summary = result.getOrThrow()
                             Toast.makeText(
                                 context,
-                                if (summary.restartRequired) {
+                                summary.report ?: if (summary.restartRequired) {
                                     context.getString(R.string.settings_import_successful)
                                 } else {
                                     context.getString(
@@ -1895,13 +1900,32 @@ private fun LanguagePickerDialog(onDismiss: () -> Unit) {
 }
 
 @Composable
+private fun backupPreview(uri: android.net.Uri): Pair<String,Boolean> {
+    val context=LocalContext.current
+    val preview by produceState("正在检查备份…" to false,uri) {
+        value = withContext(Dispatchers.IO) {
+            tk.glucodata.data.ExportPackageExporter.validateBackup(context,uri).fold({ summary ->
+                val policy=if (tk.glucodata.data.ExportPackageExporter.protectedDestination(context))
+                    "保留本机设置、活动校准和同一采样已有的值。历史和日志只补缺。"
+                else "合并历史和日志，恢复所选设置。设备需重新连接确认佩戴，旧探头参数不会自动启用。"
+                ("血糖 ${summary.historyReadings} 条 · 日志 ${summary.journalEntries} 条 · 校准 ${summary.calibrations} 条\n"+
+                    "食物 ${summary.journalFoods} 项 · 胰岛素预设 ${summary.insulinPresets} 项 · "+
+                    (if (summary.settingsIncluded) "含设置" else "不含设置")+"\n"+policy) to true
+            },{ "备份校验失败，请检查文件是否完整或版本是否兼容。" to false })
+        }
+    }
+    return preview
+}
+
+@Composable
 private fun ConfirmActionDialog(
     title: String,
     message: String,
     icon: ImageVector,
     onConfirm: () -> Unit,
     onDismiss: () -> Unit,
-    isDestructive: Boolean = false
+    isDestructive: Boolean = false,
+    confirmEnabled: Boolean = true
 ) {
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -1911,6 +1935,7 @@ private fun ConfirmActionDialog(
         confirmButton = {
             TextButton(
                 onClick = onConfirm,
+                enabled = confirmEnabled,
                 colors = if (isDestructive) ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error) else ButtonDefaults.textButtonColors()
             ) { Text(if (isDestructive) stringResource(R.string.delete) else stringResource(R.string.ok)) }
         },

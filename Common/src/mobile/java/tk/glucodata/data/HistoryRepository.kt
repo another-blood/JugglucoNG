@@ -38,8 +38,8 @@ import kotlin.concurrent.withLock
  * - Backfilling ALL existing history from ALL active sensors on first run
  * - Querying history for chart display (per-sensor or all)
  */
-class HistoryRepository internal constructor(private val database: HistoryDatabase) {
-    @JvmOverloads constructor(context: Context = Applic.app) : this(HistoryDatabase.getInstance(context))
+class HistoryRepository internal constructor(private val database: HistoryDatabase, private val owner: Context? = null) {
+    @JvmOverloads constructor(context: Context = Applic.app) : this(HistoryDatabase.getInstance(context),context.applicationContext)
     
     private val dao = database.historyDao()
     private val uncertaintyDao = database.readingUncertaintyDao()
@@ -691,6 +691,7 @@ class HistoryRepository internal constructor(private val database: HistoryDataba
                     return@withContext
                 }
                 database.withTransaction {
+                    if (dao.isReadingDeleted(serial, timestamp)>0) return@withTransaction
                     val bucketStart = (timestamp / SENSOR_MINUTE_BUCKET_MS) * SENSOR_MINUTE_BUCKET_MS
                     val existing = dao.getSensorReadingsInTimeRange(
                         sensorSerial = serial,
@@ -762,7 +763,7 @@ class HistoryRepository internal constructor(private val database: HistoryDataba
                                 }
                             }
                     }
-                    val readingsWithStableProvenance = filteredReadings.map { incoming ->
+                    val readingsWithStableProvenance = filterDeletedReadings(filteredReadings).map { incoming ->
                         val existing = existingByKey[incoming.sensorSerial to incoming.timestamp]
                         CgmHistoryProvenance.resolve(existing, incoming.copy(
                             source = HistorySourceProvenance.stableSource(existing?.source, incoming.source),
@@ -795,7 +796,11 @@ class HistoryRepository internal constructor(private val database: HistoryDataba
             val ids = resolveQuerySensorSerials(sensorSerial).ifEmpty { listOf(serial) }
             val buckets = ids.flatMap { dao.getSensorReadingsInTimeRange(it, start, end) }.distinctBy { it.id }
                 .groupBy { it.timestamp / SENSOR_MINUTE_BUCKET_MS }
+            val removed = ids.flatMap { id -> samples.map { it.timestampMs }.chunked(500).flatMap {
+                dao.getDeletedTimestampsForSensor(id,it)
+            } }.toSet()
             samples.mapNotNull { sample ->
+                if (sample.timestampMs in removed) return@mapNotNull null
                 val incoming = CgmHistoryProvenance.row(serial, sample)
                 val bucket = buckets[sample.timestampMs / SENSOR_MINUTE_BUCKET_MS].orEmpty()
                 if (bucket.size > 1) return@mapNotNull null // Ambiguous historical aliases stay untouched.
@@ -856,7 +861,7 @@ class HistoryRepository internal constructor(private val database: HistoryDataba
                     }
                     val managed = CgmHistoryProvenance.managed(sensorSerial)
                     val buckets = existingProvenance.values.groupBy { it.timestamp / bucketDurationMs }
-                    val safeReadings = collapsedReadings.filter { incoming ->
+                    val safeReadings = filterDeletedReadings(collapsedReadings).filter { incoming ->
                         val previous = buckets[incoming.timestamp / bucketDurationMs].orEmpty()
                         val protected = managed || incoming.cgmSampleId != null || previous.any { it.cgmSampleId != null }
                         !protected || previous.none { it.timestamp != incoming.timestamp }
@@ -2139,16 +2144,7 @@ class HistoryRepository internal constructor(private val database: HistoryDataba
         )
         if (targets.isEmpty()) return emptyList()
         withContext(Dispatchers.IO) {
-            try {
-                database.withTransaction {
-                    targets.forEach { dao.deleteForSensor(it) }
-                    uncertaintyDao.deleteForSensors(targets)
-                    displayDao.deleteForSensors(targets)
-                }
-                Log.i(TAG, "Deleted all Room history for sensor $serial as $targets")
-            } catch (e: Exception) {
-                Log.e(TAG, "Error deleting all history for sensor $serial", e)
-            }
+            WearRemoval.erase(owner,database,owner?.let { tk.glucodata.CgmProvenance.store(it) },targets)
         }
         return targets
     }
