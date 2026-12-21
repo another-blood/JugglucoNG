@@ -157,7 +157,9 @@ internal class AiDexHistoryImport private constructor(
             return "X-$upper".takeIf { it in known }
         }
 
-        suspend fun prepare(context: Context, payload: JSONObject, counts: Map<String, Int>, drivers: List<AiDexBleManager>): AiDexHistoryImport {
+        suspend fun prepare(context: Context, payload: JSONObject, counts: Map<String, Int>, drivers: List<AiDexBleManager>,
+            excludedOriginals: Map<String, Set<Long>> = emptyMap(),
+        ): AiDexHistoryImport {
             val prefs = context.getSharedPreferences("AiDexNativePrefs", Context.MODE_PRIVATE)
             val backup = payload.optJSONObject("settings")?.optJSONObject("sharedPreferences")
                 ?.optJSONObject("AiDexNativePrefs")?.optJSONObject("values") ?: JSONObject()
@@ -193,7 +195,8 @@ internal class AiDexHistoryImport private constructor(
                 // then let local originals win: the plan must equal the restored journal.
                 if (encoded != null) AiDexSampleJournal.latestRevisions(
                     AiDexSampleJournal.decode(android.util.Base64.decode(encoded, android.util.Base64.DEFAULT)),
-                ).values.forEach { merged.putIfAbsent(it.minute, it) }
+                ).values.filterNot { it.minute in excludedOriginals[path].orEmpty() }
+                    .forEach { merged.putIfAbsent(it.minute, it) }
                 sourceMaps[id] = merged.values.toList()
             }
             return AiDexHistoryImport(context, known, counts.keys, selections, newSensors, backup, sourceMaps)

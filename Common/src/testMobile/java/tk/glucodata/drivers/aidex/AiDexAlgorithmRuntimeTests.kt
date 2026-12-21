@@ -713,6 +713,19 @@ class AiDexAlgorithmRuntimeTests {
 
     private fun retainedRows() = runBlocking { HistoryDatabase.getInstance(Applic.app).historyDao().getReadingsSinceForSensor(serial, 0L) }
 
+    @Test fun journalDeletionFollowsTheSensorAndShortAliasOnly() {
+        val sample = sample(1)
+        val other = "X-222227QA02"
+        val dir = Applic.app.filesDir
+        fun path(id: String) = AiDexSourceJournalBackup.file(dir, id).relativeTo(dir).invariantSeparatorsPath
+        fun deleted(id: String) = tk.glucodata.data.DeletedHistoryReading(sample.timestampMs, id, sample.timestampMs)
+        val blocked = ExportPackageExporter.excludedAiDexMinutes(dir, listOf(
+            deleted("ANY:AA:BB:CC:DD:EE:FF"), deleted(other.removePrefix("X-")), deleted(other),
+        ))
+        assertEquals(mapOf(path(other) to setOf(sample.minute)), blocked)
+        assertFalse(path(serial) in blocked)
+    }
+
     @Test fun olderStockBackupKeepsNewerCalibratedRowsAndRebuildsIncomingFromBackupOriginals() {
         saveRealAutoReference()
         val late = sample(10)

@@ -617,6 +617,21 @@ object ExportPackageExporter {
         )
     }
 
+    /** Journal paths use the full AiDEX id, Room may contain its short alias. */
+    internal fun excludedAiDexMinutes(
+        filesDir: File, markers: List<DeletedHistoryReading>,
+    ): Map<String, Set<Long>> {
+        val result = mutableMapOf<String, MutableSet<Long>>()
+        for ((serial, rows) in markers.groupBy { it.sensorSerial }) {
+            val alias = serial.trim().uppercase(Locale.ROOT)
+            if (alias.isBlank() || ':' in alias) continue
+            val id = if (alias.startsWith("X-")) alias else "X-$alias"
+            val path = AiDexSourceJournalBackup.file(filesDir, id).relativeTo(filesDir).invariantSeparatorsPath
+            rows.mapTo(result.getOrPut(path) { hashSetOf() }) { it.timestamp / 60_000L }
+        }
+        return result
+    }
+
     private fun buildSensorSourceJournals(context: Context, deleted: List<DeletedHistoryReading>): JSONObject {
         val result = JSONObject()
         val excluded=mutableMapOf<String,MutableSet<Long>>()
@@ -629,9 +644,9 @@ object ExportPackageExporter {
             }
         }
         // The native source journal may also contain samples that have since been deleted.
-        val removed = deleted.mapTo(hashSetOf()) { it.timestamp / 60_000L }
+        val removed = excludedAiDexMinutes(context.filesDir, deleted)
         AiDexSourceJournalBackup.collect(context.filesDir).forEach { (relativePath, bytes) ->
-            val filtered = AiDexSampleJournal.withoutMinutes(bytes, removed)
+            val filtered = AiDexSampleJournal.withoutMinutes(bytes, removed[relativePath].orEmpty())
             if (filtered.isNotEmpty()) result.put(relativePath, JSONObject()
                 .put("byteCount", filtered.size)
                 .put("base64", android.util.Base64.encodeToString(filtered, android.util.Base64.NO_WRAP)))
@@ -779,7 +794,10 @@ object ExportPackageExporter {
         val database = HistoryDatabase.getInstance(context)
         val drivers = activeAiDexWriters()
         val payload = source ?: JSONObject().put("history", history)
-        val plan = AiDexHistoryImport.prepare(context, payload, readings.groupingBy { it.sensorSerial }.eachCount(), drivers)
+        val removed = if ((history.optJSONObject("sensorSourceJournals")?.length() ?: 0) > 0) {
+            excludedAiDexMinutes(context.filesDir, database.historyDao().getDeletedReadingsSince(0) + deleted)
+        } else emptyMap()
+        val plan = AiDexHistoryImport.prepare(context, payload, readings.groupingBy { it.sensorSerial }.eachCount(), drivers, removed)
         if (plan.sensorIds.isEmpty()) {
             stage()
             return WearRestore.merge(database, CgmProvenance.store(context), catalog, readings, deleted, displays)
@@ -798,7 +816,8 @@ object ExportPackageExporter {
         val originals = plan.sensorIds.mapNotNull { id ->
             val path = AiDexSourceJournalBackup.file(context.filesDir, id).relativeTo(context.filesDir).invariantSeparatorsPath
             val encoded = journals?.optJSONObject(path)?.optString("base64") ?: return@mapNotNull null
-            path to android.util.Base64.decode(encoded, android.util.Base64.DEFAULT)
+            val bytes = android.util.Base64.decode(encoded, android.util.Base64.DEFAULT)
+            path to AiDexSampleJournal.withoutMinutes(bytes, removed[path].orEmpty())
         }
         return withAiDexHistoryWriters(plan.sensorIds) { current ->
             drivers.filter { it.SerialNumber.uppercase(Locale.ROOT) in plan.sensorIds }.forEach { old ->
