@@ -511,10 +511,9 @@ class HistoryRepository internal constructor(private val database: HistoryDataba
             val write: suspend () -> Boolean = {
                 val repository = HistoryRepository()
                 rows.groupBy { it.sensorSerial }.all { (storageId, values) ->
-                    val stored = repository.storeReadingsReplacingSensorBuckets(storageId, values, SENSOR_MINUTE_BUCKET_MS, authorizedCgmRevisions = authorized)
-                    if (stored && authorized.isNotEmpty()) repository.voidRecordsRewrittenByDriver(sensorSerial, storageId,
-                        values.filter { it.cgmSampleId in authorized })
-                    stored
+                    repository.storeReadingsReplacingSensorBuckets(
+                        storageId, values, SENSOR_MINUTE_BUCKET_MS, authorizedCgmRevisions = authorized,
+                    )
                 }
             }
             return if (blocking) kotlinx.coroutines.runBlocking { write() } else {
@@ -978,6 +977,22 @@ class HistoryRepository internal constructor(private val database: HistoryDataba
                             ),
                         ), rewriteAuthorized = incoming.cgmSampleId in authorizedCgmRevisions)
                     }
+                    // A confirmed probe revision may release a frozen minute. Compare only rows
+                    // that survived conflict resolution, in the same transaction as the write.
+                    // Missing samples, other devices and an unchanged lane keep their displays.
+                    if (authorizedCgmRevisions.isNotEmpty()) {
+                        val revised = readingsWithStableSources.filter { it.cgmSampleId in authorizedCgmRevisions }
+                        if (revised.isNotEmpty()) {
+                            val records = displayDao.getBetween(
+                                ReadingDisplay.minuteOf(revised.minOf { it.timestamp }),
+                                ReadingDisplay.minuteOf(revised.maxOf { it.timestamp }),
+                            )
+                            RecordedDisplayVoiding.changedMinutes(
+                                records, sensorSerial, existingProvenance.values.toList(), revised,
+                                autoLaneRewritten = true, rawLaneRewritten = true,
+                            ).chunked(500).forEach { displayDao.deleteAtMinutes(it, sealHorizon = null) }
+                        }
+                    }
                     // The record may be smoothed or calibrated, so comparing it
                     // with a sensor value cannot establish that history changed.
                     // Compare the actual source rows, under the same transaction
@@ -1099,54 +1114,6 @@ class HistoryRepository internal constructor(private val database: HistoryDataba
             } catch (e: Exception) {
                 Log.e(TAG, "Failed removing history rows left behind for $roomSerial", e)
                 null
-            }
-        }
-    }
-
-    suspend fun voidRecordsRewrittenByDriver(
-        driverSerial: String,
-        roomSerial: String,
-        rewritten: List<HistoryReading>,
-    ): Int {
-        if (rewritten.isEmpty()) return 0
-        val manualHistoryRewrite = (tk.glucodata.drivers.ManagedSensorRuntime.resolveDriver(driverSerial)
-            as? tk.glucodata.drivers.anytime.AnytimeDriver)?.isManualHistoryRecomputeActive() == true
-        val autoIntegrated = runCatching {
-            tk.glucodata.drivers.ManagedSensorRuntime.integratesUserCalibration(driverSerial, false)
-        }.getOrDefault(false)
-        val rawIntegrated = runCatching {
-            tk.glucodata.drivers.ManagedSensorRuntime.integratesUserCalibration(driverSerial, true)
-                || manualHistoryRewrite
-        }.getOrDefault(false)
-        if (!autoIntegrated && !rawIntegrated) return 0
-        return withContext(Dispatchers.IO) {
-            try {
-                val start = ReadingDisplay.minuteOf(rewritten.minOf { it.timestamp })
-                val end = ReadingDisplay.minuteOf(rewritten.maxOf { it.timestamp })
-                val records = displayDao.getBetween(start, end)
-                val minutes = RecordedDisplayVoiding.minutesToVoid(
-                    records, roomSerial, rewritten, autoIntegrated, rawIntegrated,
-                    invalidateMissing = !manualHistoryRewrite,
-                )
-                if (minutes.isEmpty()) return@withContext 0
-                var deleted = 0
-                database.withTransaction {
-                    // Under SQLite's older 999-variable ceiling, which some devices still have.
-                    minutes.chunked(500).forEach { chunk ->
-                        deleted += displayDao.deleteAtMinutes(chunk, sealHorizon = null)
-                    }
-                }
-                tk.glucodata.Log.i(
-                    TAG,
-                    "voided $deleted recorded minutes for $roomSerial: the driver rewrote " +
-                        "${rewritten.size} readings between $start and $end"
-                )
-                deleted
-            } catch (e: kotlinx.coroutines.CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Log.e(TAG, "Failed voiding recorded minutes for $roomSerial", e)
-                0
             }
         }
     }

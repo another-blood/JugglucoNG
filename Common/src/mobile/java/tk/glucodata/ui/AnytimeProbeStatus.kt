@@ -22,7 +22,7 @@ internal fun AnytimeProbeStatus(serial: String, model: SensorViewModel) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text("探头二维码与算法状态", style = MaterialTheme.typography.titleMedium)
             Text(status, style = MaterialTheme.typography.bodySmall)
-            TextButton(onClick = { editing = true; message = "" }) { Text("扫描或更新当前探头二维码") }
+            TextButton(shapes = ButtonDefaults.shapes(), onClick = { editing = true; message = "" }) { Text("扫描或更新当前探头二维码") }
             if (message.isNotEmpty()) Text(message)
         }
     }
@@ -36,11 +36,11 @@ internal fun AnytimeProbeStatus(serial: String, model: SensorViewModel) {
             OutlinedTextField(raw, { raw = it }, label = { Text("二维码／手动校准码") })
             if (message.isNotEmpty()) Text(message)
         }
-    }, confirmButton = { TextButton(onClick = {
+    }, confirmButton = { TextButton(shapes = ButtonDefaults.shapes(), onClick = {
         if (model.updateAnytimeProbeQr(serial, raw)) {
             editing = false
             raw = ""
             message = "已接收有效二维码，计算器将在下一条实时采样使用更新后的配置。请核对下方运行状态。"
         } else message = "二维码无效或传感器未找到，原有参数与历史已保留。"
-    }) { Text("确认用于当前探头") } }, dismissButton = { TextButton(onClick = { editing = false }) { Text("取消") } })
+    }) { Text("确认用于当前探头") } }, dismissButton = { TextButton(shapes = ButtonDefaults.shapes(), onClick = { editing = false }) { Text("取消") } })
 }

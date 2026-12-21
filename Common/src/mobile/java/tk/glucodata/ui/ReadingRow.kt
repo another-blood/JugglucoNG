@@ -279,7 +279,7 @@ fun ReadingRow(
             if (sourceLabel != null) {
                 Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 8.dp)) {
                     Box(Modifier.size(7.dp).background(sourceColorArgb?.let { Color(it) } ?: primaryColor, androidx.compose.foundation.shape.CircleShape))
-                    Text(sourceLabel, Modifier.padding(start = 6.dp), style = MaterialTheme.typography.labelSmall, color = timeColor)
+                    Text(sourceLabel, Modifier.padding(start = 4.dp), style = MaterialTheme.typography.labelSmall, color = timeColor)
                 }
             }
 

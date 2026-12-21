@@ -11,8 +11,9 @@ class RecordedDisplayVoidingTests {
             record(2, 70f, serial = "other"))
         val rewritten = listOf(reading(0, 120f, 95f), reading(2, 120f, 99f))
         assertEquals(listOf(record(0, 0f).timestamp, record(2, 0f).timestamp),
-            RecordedDisplayVoiding.minutesToVoid(records, SERIAL, rewritten,
-                autoLaneIntegrated = true, rawLaneIntegrated = true, invalidateMissing = false))
+            RecordedDisplayVoiding.changedMinutes(records, SERIAL,
+                listOf(reading(0, 100f), reading(1, 104f), reading(2, 120f, 90f)), rewritten,
+                autoLaneRewritten = true, rawLaneRewritten = true))
     }
 
     private companion object {

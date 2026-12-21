@@ -1,5 +1,7 @@
 package tk.glucodata.ui
 
+import androidx.compose.ui.res.stringResource
+import tk.glucodata.R
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -22,7 +24,7 @@ import java.util.Locale
 
 @Composable
 internal fun WearHistoryEntry(open: () -> Unit) {
-    OutlinedButton(onClick = open, modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp)) {
+    OutlinedButton(shapes = ButtonDefaults.shapes(), onClick = open, modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp)) {
         Text("佩戴历史与校准管理")
     }
 }
@@ -156,7 +158,7 @@ internal fun WearHistoryScreen(close: () -> Unit) {
             text = { Text(group.title(info.family)+" · "+group.wear?.take(8)+"\n"+
                 "${group.count} 条血糖，${info.versions.size} 个参数版本，${info.revisionCount} 条修订。\n"+
                 "将清除本周期的本地采样、重算输入和不再使用的参数。其他周期、未知记录和云端副本会保留。此操作无法撤销。") },
-            confirmButton = { TextButton(onClick = {
+            confirmButton = { TextButton(shapes = ButtonDefaults.shapes(), onClick = {
                 confirmDelete=false
                 load {
                     withContext(Dispatchers.IO) { repo.remove(group) }
@@ -167,21 +169,21 @@ internal fun WearHistoryScreen(close: () -> Unit) {
                     message="已删除本次佩戴历史"
                 }
             }) { Text("确认删除",color=MaterialTheme.colorScheme.error) } },
-            dismissButton = { TextButton(onClick = { confirmDelete=false }) { Text("取消") } })
+            dismissButton = { TextButton(shapes = ButtonDefaults.shapes(), onClick = { confirmDelete=false }) { Text("取消") } })
     }
     Column(Modifier.fillMaxSize().statusBarsPadding().padding(horizontal = 16.dp)) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            TextButton(onClick = ::back, enabled = !busy) { Text("返回") }
+            TextButton(shapes = ButtonDefaults.shapes(), onClick = ::back, enabled = !busy) { Text("返回") }
             Text("佩戴历史与校准管理", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
-            TextButton(onClick = { load { refresh() } }, enabled = !busy) { Text("刷新") }
+            TextButton(shapes = ButtonDefaults.shapes(), onClick = { load { refresh() } }, enabled = !busy) { Text("刷新") }
         }
-        if (cleanupPending) TextButton(onClick = {
+        if (cleanupPending) TextButton(shapes = ButtonDefaults.shapes(), onClick = {
             load { withContext(Dispatchers.IO) { repo.retryCleanup() }; refresh() }
         },enabled=!busy) { Text("历史恢复或清理未完成 · 重试") }
         if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
         message?.let { Text(it, Modifier.padding(vertical = 8.dp), color = MaterialTheme.colorScheme.primary) }
         if (group == null || info == null) {
-            LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp), contentPadding = PaddingValues(bottom = 96.dp)) {
+            LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp), contentPadding = PaddingValues(bottom = 96.dp)) {
                 item { Note("按最近采样排序。时间按手机当前时区显示，历史采样时间保持不变。") }
                 if (groups.isEmpty() && !busy) item { Text("暂无血糖记录") }
                 items(groups) { g ->
@@ -196,7 +198,7 @@ internal fun WearHistoryScreen(close: () -> Unit) {
                             readings = r
                         }
                     }, enabled = !busy, modifier = Modifier.fillMaxWidth()) {
-                        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             Text(g.title(labels[g.device]), style = MaterialTheme.typography.titleMedium)
                             Text(if (g.wear == null || g.device == null) "周期未知 · 仅查看" else
                                 "探头周期 " + g.wear.take(8) + " · " + g.versions + " 个参数版本")
@@ -213,7 +215,7 @@ internal fun WearHistoryScreen(close: () -> Unit) {
             info.end?.let { Note("周期结束 " + time(it)) }
             if (info.conflict) Note("周期边界有冲突，已保留原始采样，暂停重算和删除。")
             if (!info.conflict && info.end!=null && info.end<=System.currentTimeMillis())
-                TextButton(onClick={ confirmDelete=true },enabled=!busy && !cleanupPending) {
+                TextButton(shapes = ButtonDefaults.shapes(), onClick={ confirmDelete=true },enabled=!busy && !cleanupPending) {
                     Text("删除本次佩戴历史", color=MaterialTheme.colorScheme.error)
                 }
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
@@ -222,7 +224,7 @@ internal fun WearHistoryScreen(close: () -> Unit) {
                 }
             }
             key(tab, page) {
-                LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp), contentPadding = PaddingValues(bottom = 100.dp)) {
+                LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp), contentPadding = PaddingValues(bottom = 100.dp)) {
                     when (tab) {
                         0 -> {
                             item {
@@ -232,17 +234,17 @@ internal fun WearHistoryScreen(close: () -> Unit) {
                                         readings = withContext(Dispatchers.IO) { repo.page(group, n) }
                                         page = n
                                     }
-                                    TextButton({ go(page - 1) }, enabled = !busy && page > 0) { Text("上一页") }
+                                    TextButton(shapes = ButtonDefaults.shapes(), onClick = { go(page - 1) }, enabled = !busy && page > 0) { Text("上一页") }
                                     Note("第 " + (page + 1) + " 页 · " + unit)
-                                    TextButton({ go(page + 1) }, enabled = !busy && (page + 1) * WearHistoryRepository.PAGE_SIZE < group.count) { Text("下一页") }
+                                    TextButton(shapes = ButtonDefaults.shapes(), onClick = { go(page + 1) }, enabled = !busy && (page + 1) * WearHistoryRepository.PAGE_SIZE < group.count) { Text("下一页") }
                                 }
                             }
                             items(readings) { r ->
                                 Column {
                                     Note(time(r.timestamp) + " · " + (r.parameterVersionId?.take(8) ?: "参数未知"))
                                     r.cgmSampleId?.let { Note("采样 " + it.take(8)) }
-                                    Text("Auto  " + (if (r.value > 0) value(r.value) else "—") +
-                                        "     Raw  " + (if (r.rawValue > 0) value(r.rawValue) else "—"))
+                                    Text(stringResource(R.string.wear_sample_values, if (r.value > 0) value(r.value) else "—",
+                                        if (r.rawValue > 0) value(r.rawValue) else "—"))
                                     HorizontalDivider(Modifier.padding(top = 8.dp))
                                 }
                             }
@@ -252,7 +254,7 @@ internal fun WearHistoryScreen(close: () -> Unit) {
                                 "选择本周期用过的版本预览。重算不会修改实时算法或其他探头。") }
                             items(info.versions) { v ->
                                 OutlinedCard(Modifier.fillMaxWidth()) {
-                                    Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                         Text(v.algorithm + " · " + v.id.take(8), style = MaterialTheme.typography.titleMedium)
                                         Note("版本首次记录 " + time(v.recorded))
                                         Text(v.summary())
@@ -261,7 +263,7 @@ internal fun WearHistoryScreen(close: () -> Unit) {
                                             Note("缺少可复现的参数或归属证据，仅供查看。")
                                         else {
                                             if (info.family == "mq") Note("按此版本固定 K、B 重放，不使用二维码推断归属。")
-                                            OutlinedButton(onClick = {
+                                            OutlinedButton(shapes = ButtonDefaults.shapes(), onClick = {
                                                 load {
                                                     val plan = withContext(Dispatchers.IO) { repo.preview(group, v.id) }
                                                     if (plan.changes.isEmpty()) message = "已核对，结果相同。跳过 " + plan.skipped + " 条。"
@@ -280,8 +282,8 @@ internal fun WearHistoryScreen(close: () -> Unit) {
                                     Note(time(r.revisedAt) + " · 采样 " + r.sampleId.take(8))
                                     Text(if (r.oldVersion == r.newVersion) "同版本重算 · " + r.newVersion.take(8)
                                         else r.oldVersion.take(8) + " → " + r.newVersion.take(8))
-                                    Text("Auto " + value(r.oldValue) + " → " + value(r.newValue) +
-                                        "    Raw " + value(r.oldRaw) + " → " + value(r.newRaw))
+                                    Text(stringResource(R.string.wear_revision_values, value(r.oldValue), value(r.newValue),
+                                        value(r.oldRaw), value(r.newRaw)))
                                 }
                             }
                         }
@@ -301,14 +303,14 @@ internal fun WearHistoryScreen(close: () -> Unit) {
                     Note("最近最多 5 条变更 · $unit")
                     plan.changes.takeLast(5).reversed().forEach { (a,b) ->
                         Note(time(a.timestamp))
-                        Text("Auto " + value(a.value) + " → " + value(b.value) +
-                            "\nRaw " + value(a.rawValue) + " → " + value(b.rawValue))
+                        Text(stringResource(R.string.wear_revision_values, value(a.value), value(b.value),
+                            value(a.rawValue), value(b.rawValue)))
                     }
                     Text("变化的通道会清除对应的旧显示缓存。原值会记入修订记录。只更新手机本地历史，不会重置探头、修改实时参数或主动补传到其他平台。")
                 }
             },
-            dismissButton = { TextButton({ preview = null }) { Text("取消") } },
-            confirmButton = { Button({
+            dismissButton = { TextButton(shapes = ButtonDefaults.shapes(), onClick = { preview = null }) { Text("取消") } },
+            confirmButton = { Button(shapes = ButtonDefaults.shapes(), onClick = {
                 preview = null
                 load {
                     val count = withContext(Dispatchers.IO) { repo.apply(plan) }

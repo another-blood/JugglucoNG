@@ -40,7 +40,7 @@ internal fun HistorySensorControls(
             label = { Text(stringResource(labels[it.ordinal])) },
             modifier = Modifier.fillMaxWidth(),
         )
-        TextButton(onClick = { showSources = true }, modifier = Modifier.fillMaxWidth()) {
+        TextButton(shapes = ButtonDefaults.shapes(), onClick = { showSources = true }, modifier = Modifier.fillMaxWidth()) {
             Text(
                 text = when (selection.mode) {
                     HistorySensorMode.SINGLE -> {
@@ -71,7 +71,7 @@ internal fun HistorySensorControls(
                         if (selection.mode == HistorySensorMode.SINGLE) { onSingle(source.id); showSources = false }
                         else if (selection.mode == HistorySensorMode.SELECTED) onToggle(source.id)
                     }
-                    Row(Modifier.fillMaxWidth().clickable(enabled = selection.mode != HistorySensorMode.ALL, onClick = choose).padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Row(Modifier.fillMaxWidth().clickable(enabled = selection.mode != HistorySensorMode.ALL, onClick = choose).padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                         when (selection.mode) {
                             HistorySensorMode.SINGLE -> RadioButton(selected = selection.singleSensor == source.id, onClick = choose)
                             HistorySensorMode.SELECTED -> Checkbox(checked = source.id in selection.selectedSensors, onCheckedChange = { choose() })
@@ -83,6 +83,6 @@ internal fun HistorySensorControls(
                 }
             }
         },
-        confirmButton = { TextButton(onClick = { showSources = false }) { Text(stringResource(android.R.string.ok)) } },
+        confirmButton = { TextButton(shapes = ButtonDefaults.shapes(), onClick = { showSources = false }) { Text(stringResource(android.R.string.ok)) } },
     )
 }

@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="wear_sample_values">Auto %1$s · Raw %2$s</string>
+    <string name="wear_revision_values">Auto %1$s → %2$s\nRaw %3$s → %4$s</string>
+</resources>

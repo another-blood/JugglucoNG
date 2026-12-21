@@ -53,6 +53,7 @@ def main():
 #include <cassert>
 #include <cmath>
 #include <cstdint>
+#include "healthconnectcursor.hpp"
 #include <climits>
 #include <charconv>
 #include <span>
@@ -90,7 +91,7 @@ constexpr float convfactordL = 180.182f;
 constexpr int maxminutes = 100000;
 float gconvert(int value) { return value; }
 /* SCANDATA */;
-struct Info { uint32_t caliNr = 1, viewMode = 0, starttime = 1760000000, pollcount = 0, pollstart = 0; uint16_t nightiter = 0; CaliPara caliPara[1]; };
+struct Info { uint32_t caliNr = 1, viewMode = 0, starttime = 1760000000, pollcount = 0, pollstart = 0; uint16_t nightiter = 0, healthconnectiter = 0; CaliPara caliPara[1]; };
 struct SensorGlucoseData {
     static recursive_mutex &pollWriteMutex() { static recursive_mutex lock; return lock; }
     // Whether the calling thread holds the poll write lock: it is a recursive mutex,
@@ -665,7 +666,7 @@ int main() {
         binary = Path(directory) / "test"
         source.write_text(code)
         subprocess.run(shlex.split(os.environ.get("CXX", "c++")) + [
-            "-std=c++20", "-pthread", str(source), "-o", str(binary),
+            "-std=c++20", "-pthread", "-I", str(CPP), str(source), "-o", str(binary),
         ], check=True)
         subprocess.run([str(binary)], cwd=directory, check=True)
 

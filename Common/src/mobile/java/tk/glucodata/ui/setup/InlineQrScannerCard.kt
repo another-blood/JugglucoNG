@@ -578,7 +578,7 @@ fun InlineQrScannerCard(
             }
         }
         if (showGalleryPicker) {
-            OutlinedButton(
+            OutlinedButton(shapes = ButtonDefaults.shapes(),
                 modifier = Modifier.padding(top = 8.dp),
                 enabled = scannerEnabled && !galleryBusy,
                 onClick = {

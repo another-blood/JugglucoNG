@@ -2868,7 +2868,7 @@ fun SensorCard(
 
             // --- ACTION BUTTONS (Always Visible) ---
             Spacer(modifier = Modifier.height(8.dp))
-            OutlinedButton(onClick = {
+            OutlinedButton(shapes = ButtonDefaults.shapes(), onClick = {
                 context.startActivity(android.content.Intent(context, tk.glucodata.healthinsights.HealthInsightsActivity::class.java)
                     .putExtra("source_serial", sensor.serial))
             }, modifier = Modifier.fillMaxWidth()) { Text("查询该传感器的健康数据来源") }

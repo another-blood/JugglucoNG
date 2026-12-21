@@ -32,10 +32,10 @@ internal fun SibionicsProbeStatus(serial: String, model: SensorViewModel) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text("探头二维码与算法状态", style = MaterialTheme.typography.titleMedium)
             SelectionContainer { Text(status, style = MaterialTheme.typography.bodySmall) }
-            TextButton(onClick = { showProbeCode = !showProbeCode }) {
+            TextButton(shapes = ButtonDefaults.shapes(), onClick = { showProbeCode = !showProbeCode }) {
                 Text(if (showProbeCode) "隐藏探头识别码" else "查看／复制探头识别码")
             }
-            TextButton(onClick = { editingWearStart = model.sibionicsProbeWearStart(serial); editing = true; raw = ""; message = "" }) {
+            TextButton(shapes = ButtonDefaults.shapes(), onClick = { editingWearStart = model.sibionicsProbeWearStart(serial); editing = true; raw = ""; message = "" }) {
                 Text("扫描或更新当前探头二维码")
             }
             if (message.isNotEmpty()) Text(message, style = MaterialTheme.typography.bodySmall)
@@ -58,7 +58,7 @@ internal fun SibionicsProbeStatus(serial: String, model: SensorViewModel) {
                 parsed?.let { Text("解码工厂初始灵敏度：%.2f".format(it.sensitivity)) }
                 if (message.isNotEmpty()) Text(message, style = MaterialTheme.typography.bodySmall)
             }
-        }, confirmButton = { TextButton(enabled = parsed != null && !saving, onClick = {
+        }, confirmButton = { TextButton(shapes = ButtonDefaults.shapes(), enabled = parsed != null && !saving, onClick = {
             saving = true
             val submittedRaw = raw
             scope.launch {
@@ -71,5 +71,5 @@ internal fun SibionicsProbeStatus(serial: String, model: SensorViewModel) {
                 } finally { saving = false }
             }
         }) { Text(if (saving) "正在保存" else "确认用于当前探头") } },
-        dismissButton = { TextButton(enabled = !saving, onClick = { editing = false }) { Text("取消") } })
+        dismissButton = { TextButton(shapes = ButtonDefaults.shapes(), enabled = !saving, onClick = { editing = false }) { Text("取消") } })
 }

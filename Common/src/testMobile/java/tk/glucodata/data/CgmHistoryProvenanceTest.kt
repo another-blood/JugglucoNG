@@ -115,4 +115,33 @@ class CgmHistoryProvenanceTest {
             after.filter { it.timestamp == oldTime || it.sensorSerial == "SIBI:P225043XYZ" })
         assertEquals(before.map { it.id }, after.map { it.id })
     }
+
+    @Test fun confirmedPartialRewriteOnlyReleasesChangedLanesOfAcceptedSamples() = fixture { db, repo, _ ->
+        val serial = "SIBI:P225043JMV"
+        val samples = (0..6).map { index ->
+            row(start + index * 60_000L, serial = serial).copy(
+                cgmSampleId = "sample-$index", cgmDeviceId = "device", wearSessionId = "wear",
+                parameterVersionId = "prior",
+            )
+        }
+        val displays = samples.mapIndexed { i, source ->
+            ReadingDisplay(ReadingDisplay.minuteOf(source.timestamp), if (i == 6) "other" else serial,
+                151f, if (i in 3..4) 1 else 0, 1L, start)
+        }
+        db.historyDao().insertAll(samples)
+        db.readingDisplayDao().sealAll(displays)
+        val offered = samples.mapIndexedNotNull { i, source ->
+            when (i) {
+                0, 3, 6 -> source.copy(value = 119f)
+                1 -> null
+                2 -> source.copy(wearSessionId = "other", value = 200f)
+                4 -> source.copy(rawValue = 103f)
+                else -> source
+            }?.copy(parameterVersionId = "after")
+        }
+        assertTrue(repo.storeReadingsReplacingSensorBuckets(serial, offered, 60_000L,
+            authorizedCgmRevisions = offered.mapNotNull { it.cgmSampleId }.toSet()))
+        val remaining = db.readingDisplayDao().getBetween(0, Long.MAX_VALUE)
+        assertEquals(displays.filterIndexed { i, _ -> i != 0 && i != 4 }.toSet(), remaining.toSet())
+    }
 }
