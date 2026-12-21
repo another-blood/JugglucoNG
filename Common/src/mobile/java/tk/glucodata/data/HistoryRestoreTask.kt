@@ -14,8 +14,46 @@ internal object HistoryRestoreTask {
     private fun path(context: Context) = File(context.noBackupFilesDir, "wear-restore-v1.json.gz")
     fun pending(context: Context) = path(context).isFile
 
-    fun stage(context: Context, version: Int, history: JSONObject) {
+    // Only the digest and phase survive a clean import. Never store the settings,
+    // calibration values or source URI in a receipt. Older tasks without a receipt
+    // always use the conservative history-only path.
+    private fun receipt(c: Context)=c.getSharedPreferences("wear_restore_receipt",Context.MODE_PRIVATE)
+
+    private fun digest(payload: JSONObject): String {
+        val digest=java.security.MessageDigest.getInstance("SHA-256")
+        val sink=object: java.io.OutputStream() {
+            override fun write(b: Int) = digest.update(b.toByte())
+            override fun write(bytes: ByteArray, off: Int, len: Int) = digest.update(bytes,off,len)
+        }
+        ExportPackageCodec.writeJson(sink,payload,ExportCompression.NONE)
+        return digest.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    fun clearReceipt(c: Context) { check(receipt(c).edit().clear().commit()) }
+    fun settingsDone(c: Context) = receipt(c).getBoolean("settings",false)
+    fun markSettingsDone(c: Context) { check(receipt(c).edit().putBoolean("settings",true).commit()) }
+
+    suspend fun canFinish(c: Context, payload: JSONObject): Boolean {
+        val saved=receipt(c)
+        val token=saved.getString("token",null) ?: return false
+        val history=payload.optJSONObject("history") ?: return false
+        if (digest(payload)!=token) return false
+        val db=HistoryDatabase.getInstance(c)
+        if (WearRestore.protectRuntime(c) || db.wearHistoryDao().pending().isNotEmpty() ||
+            tk.glucodata.data.calibration.CalibrationDatabase.getInstance(c).calibrationDao().getAllSync().isNotEmpty()) return false
+        // The normal merge also checks each row for conflicts before applying the remaining sections.
+        return db.historyDao().getCount()==history.getJSONArray("readings").length() &&
+            db.journalDao().getEntries().size==history.getJSONArray("journalEntries").length() &&
+            db.historyDao().getDeletedReadingsSince(0).size==(history.optJSONArray("deletedReadings")?.length() ?: 0)
+    }
+
+    fun stage(context: Context, version: Int, history: JSONObject,
+              clean: Boolean = false, full: JSONObject? = null, continuing: Boolean = false) {
         check(!pending(context))
+        if (!continuing) {
+            clearReceipt(context)
+            if (clean && full!=null) check(receipt(context).edit().putString("token",digest(full)).commit())
+        }
         val task = JSONObject().put("schema",ExportPackageExporter.SCHEMA).put("schemaVersion",version)
             .put("sections",JSONArray().put("history")).put("history",history)
         val file = AtomicFile(path(context))

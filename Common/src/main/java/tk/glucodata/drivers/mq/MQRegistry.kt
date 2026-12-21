@@ -241,7 +241,7 @@ object MQRegistry {
         updated.add(SensorRecord(sensorId, normalizedAddress, safeName))
         writeAll(context, updated)
 
-        if (normalizedQr.isNotEmpty() && bootstrapConfig?.snapshotId == null && bootstrapConfig?.sensorStartAtMs == null) saveQrContent(context, sensorId, normalizedQr)
+        if (normalizedQr.isNotEmpty() && !MQWearRecovery.waiting(context,sensorId) && bootstrapConfig?.snapshotId == null && bootstrapConfig?.sensorStartAtMs == null) saveQrContent(context, sensorId, normalizedQr)
 
         if (bootstrapConfig != null) {
             applyBootstrapConfig(context, sensorId, bootstrapConfig, normalizedQr.takeIf { it.isNotBlank() })
@@ -363,7 +363,7 @@ object MQRegistry {
         }
         prefs(context).edit()
             .remove("mq_wear_$canonical")
-            .remove("mq_confirmed_start_$canonical").remove("mq_candidate_$canonical").remove("mq_verified_burst_$canonical")
+            .remove("mq_confirmed_start_$canonical").remove("mq_candidate_$canonical").remove("mq_rejected_start_$canonical").remove("mq_verified_burst_$canonical")
             .putLong("mq_epoch_$canonical",MQWearRecovery.generation(context,canonical)+1)
             .remove("mq_applied_qr_$canonical")
             .remove("mq_entered_$canonical")
@@ -595,6 +595,7 @@ object MQRegistry {
                 remove("mq_wear_$sensorId")
                 remove("mq_confirmed_start_$sensorId")
                 remove("mq_candidate_$sensorId")
+                remove("mq_rejected_start_$sensorId")
                 remove("mq_verified_burst_$sensorId")
                 putLong("mq_epoch_$sensorId",MQWearRecovery.generation(context,sensorId)+1)
                 remove("mq_applied_qr_$sensorId")
@@ -806,38 +807,40 @@ object MQRegistry {
     @JvmStatic
     @JvmOverloads
     fun applyBootstrapConfig(context: Context, sensorId: String, fetchedConfig: MQBootstrapConfig, qr: String? = null) {
-        val config = if (loadLocalResetPending(context, sensorId)) {
-            if (fetchedConfig.snapshotId != null) MQBootstrapConfig(protocolType = fetchedConfig.protocolType,
-                deviation = fetchedConfig.deviation, transmitter10 = fetchedConfig.transmitter10)
-            else MQSessionRestorePolicy.withoutSession(fetchedConfig)
-        } else if (MQWearRecovery.stage(context, sensorId, fetchedConfig, qr)) {
-            MQBootstrapConfig(protocolType = fetchedConfig.protocolType, deviation = fetchedConfig.deviation,
-                transmitter10 = fetchedConfig.transmitter10)
-        } else fetchedConfig
-        if (config.snapshotId==null && config.sensorStartAtMs==null && qr!=null &&
-            config.qrSeedFingerprint==tk.glucodata.CgmProvenanceStore.digest(qr) &&
-            !MQWearRecovery.waiting(context,sensorId)) saveQrContent(context,sensorId,qr)
-        editBlocking(context) {
-            config.protocolType?.let { putInt("${MQConstants.PREF_PROTOCOL_TYPE_PREFIX}$sensorId", it) }
-            config.deviation?.let { putInt("${MQConstants.PREF_DEVIATION_PREFIX}$sensorId", it) }
-            config.transmitter10?.let { putInt("${MQConstants.PREF_TRANSMITTER10_PREFIX}$sensorId", it) }
-            config.sensitivity?.let {
-                putFloat("${MQConstants.PREF_SENSITIVITY_PREFIX}$sensorId", it)
-                putString("mq_applied_qr_$sensorId", config.qrSeedFingerprint)
+        synchronized(MQWearRecovery) {
+            val config = if (loadLocalResetPending(context, sensorId)) {
+                if (fetchedConfig.snapshotId != null) MQBootstrapConfig(protocolType = fetchedConfig.protocolType,
+                    deviation = fetchedConfig.deviation, transmitter10 = fetchedConfig.transmitter10)
+                else MQSessionRestorePolicy.withoutSession(fetchedConfig)
+            } else if (MQWearRecovery.stage(context, sensorId, fetchedConfig, qr)) {
+                MQBootstrapConfig(protocolType = fetchedConfig.protocolType, deviation = fetchedConfig.deviation,
+                    transmitter10 = fetchedConfig.transmitter10)
+            } else fetchedConfig
+            if (config.snapshotId==null && config.sensorStartAtMs==null && qr!=null &&
+                config.qrSeedFingerprint==tk.glucodata.CgmProvenanceStore.digest(qr) &&
+                !MQWearRecovery.waiting(context,sensorId)) saveQrContent(context,sensorId,qr)
+            editBlocking(context) {
+                config.protocolType?.let { putInt("${MQConstants.PREF_PROTOCOL_TYPE_PREFIX}$sensorId", it) }
+                config.deviation?.let { putInt("${MQConstants.PREF_DEVIATION_PREFIX}$sensorId", it) }
+                config.transmitter10?.let { putInt("${MQConstants.PREF_TRANSMITTER10_PREFIX}$sensorId", it) }
+                config.sensitivity?.let {
+                    putFloat("${MQConstants.PREF_SENSITIVITY_PREFIX}$sensorId", it)
+                    putString("mq_applied_qr_$sensorId", config.qrSeedFingerprint)
+                }
+                config.algorithmVersion?.let { putInt("${MQConstants.PREF_ALGORITHM_VERSION_PREFIX}$sensorId", it) }
+                config.packages?.let { putInt("${MQConstants.PREF_PACKAGES_PREFIX}$sensorId", it) }
+                config.multiplier?.let { putFloat("${MQConstants.PREF_MULTIPLIER_PREFIX}$sensorId", it) }
+                config.snapshotId?.let {
+                    putString("${MQConstants.PREF_SNAPSHOT_ID_PREFIX}$sensorId", it.trim().takeIf(String::isNotEmpty))
+                }
+                config.sensorStartAtMs?.takeIf { it > 0L }?.let {
+                    putLong("${MQConstants.PREF_SENSOR_START_AT_PREFIX}$sensorId", it)
+                }
+                config.restoredKValue?.let { putFloat("${MQConstants.PREF_K_VALUE_PREFIX}$sensorId", it) }
+                config.restoredBValue?.let { putFloat("${MQConstants.PREF_B_VALUE_PREFIX}$sensorId", it) }
+                config.restoredLastProcessed?.let { putFloat("${MQConstants.PREF_LAST_PROCESSED_PREFIX}$sensorId", it) }
+                config.restoredPacketIndex?.let { putInt("${MQConstants.PREF_LAST_PACKET_INDEX_PREFIX}$sensorId", it) }
             }
-            config.algorithmVersion?.let { putInt("${MQConstants.PREF_ALGORITHM_VERSION_PREFIX}$sensorId", it) }
-            config.packages?.let { putInt("${MQConstants.PREF_PACKAGES_PREFIX}$sensorId", it) }
-            config.multiplier?.let { putFloat("${MQConstants.PREF_MULTIPLIER_PREFIX}$sensorId", it) }
-            config.snapshotId?.let {
-                putString("${MQConstants.PREF_SNAPSHOT_ID_PREFIX}$sensorId", it.trim().takeIf(String::isNotEmpty))
-            }
-            config.sensorStartAtMs?.takeIf { it > 0L }?.let {
-                putLong("${MQConstants.PREF_SENSOR_START_AT_PREFIX}$sensorId", it)
-            }
-            config.restoredKValue?.let { putFloat("${MQConstants.PREF_K_VALUE_PREFIX}$sensorId", it) }
-            config.restoredBValue?.let { putFloat("${MQConstants.PREF_B_VALUE_PREFIX}$sensorId", it) }
-            config.restoredLastProcessed?.let { putFloat("${MQConstants.PREF_LAST_PROCESSED_PREFIX}$sensorId", it) }
-            config.restoredPacketIndex?.let { putInt("${MQConstants.PREF_LAST_PACKET_INDEX_PREFIX}$sensorId", it) }
         }
         (SensorBluetooth.gattcallbacks.firstOrNull { cb ->
             val mq = cb as? MQDriver ?: return@firstOrNull false

@@ -83,6 +83,24 @@ class HistoryMigrationTest {
         }
     }
 
+    @Test fun v35PreservesCorrectedReadingsAuditAndQueuedCleanup() {
+        val name="preserve-v35.db"
+        helper.createDatabase(name,35).use { db ->
+            db.execSQL("""INSERT INTO history_readings(id,timestamp,sensorSerial,value,rawValue,rate,source,
+                firstStoredAt,cgmDeviceId,wearSessionId,probeQrId,parameterVersionId,cgmSampleId)
+                VALUES(45,1791509400005,'SIBI:test',119.25,98.5,NULL,'sensor',1791509401005,'d','w','q','b','s')""")
+            db.execSQL("INSERT INTO wear_revisions(wearId,sampleId,revisedAt,oldVersion,newVersion,oldValue,oldRaw,newValue,newRaw) VALUES('w','s',123,'a','b',120,99,119.25,98.5)")
+            db.execSQL("INSERT INTO wear_cleanup VALUES('task','pending')")
+        }
+        helper.runMigrationsAndValidate(name,HISTORY_DATABASE_VERSION,true,*HistoryDatabase.ALL_MIGRATIONS).use { db ->
+            db.query("""SELECT * FROM history_readings h JOIN wear_revisions r ON h.cgmSampleId=r.sampleId
+                WHERE h.value=r.newValue AND h.rawValue=r.newRaw AND h.timestamp=1791509400005
+                AND h.parameterVersionId=r.newVersion AND h.probeQrId='q' AND r.oldValue=120""").use { assertEquals(1,it.count) }
+            db.query("SELECT * FROM wear_cleanup WHERE targets='pending'").use { assertEquals(1,it.count) }
+            db.query("SELECT * FROM wear_blocks").use { assertEquals(0,it.count) }
+        }
+    }
+
     @Test
     fun v34KeepsRecalculationHistoryAndStartsWithoutPendingRemovals() {
         val name="preserve-v34.db"

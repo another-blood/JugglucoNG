@@ -45,8 +45,9 @@ internal object WearRemoval {
         }
     }
 
+    private data class Selection(val device: String?, val rows: List<HistoryReading>, val hidden: Set<String>)
     private suspend fun deviceRows(dao: WearHistoryDao, store: CgmProvenanceStore?,
-                                   names: List<String>): List<HistoryReading> {
+                                   names: List<String>): Selection {
         val direct=dao.bySerial(names)
         val dbDevices=direct.mapNotNullTo(hashSetOf()) { it.cgmDeviceId }
         if (store!=null) for (name in names) store.readableDatabase.rawQuery(
@@ -55,19 +56,28 @@ internal object WearRemoval {
         }
         check(dbDevices.size<=1) { "别名关联多个设备，请改为按已确认的周期删除" }
         val device=dbDevices.singleOrNull()
-        return if (device==null) direct else {
-            val linked=dao.byDevice(device)
-            // Unknown legacy rows under other aliases are never inferred from time.
-            (direct+linked).distinctBy { it.id }
+        if (device==null) return Selection(null,direct,emptySet())
+        val rows=(direct+dao.byDevice(device)).distinctBy { it.id }
+        val hidden=mutableSetOf<String>()
+        if (store!=null) {
+            val visible=dao.groups().mapNotNullTo(hashSetOf()) { it.wear }
+            store.readableDatabase.rawQuery(
+                "SELECT DISTINCT wear_id FROM samples WHERE device_id=? AND wear_id IS NOT NULL",
+                arrayOf(device)
+            ).use { cursor ->
+                while (cursor.moveToNext()) cursor.getString(0).takeUnless(visible::contains)?.let(hidden::add)
+            }
         }
+        return Selection(device,rows,hidden)
     }
 
     suspend fun preview(context: Context,names: List<String>): String {
-        val dao=HistoryDatabase.getInstance(context).wearHistoryDao()
-        val rows=deviceRows(dao,CgmProvenance.store(context),names)
+        val db=HistoryDatabase.getInstance(context)
+        val selection=db.withTransaction { deviceRows(db.wearHistoryDao(),CgmProvenance.store(context),names) }
+        val rows=selection.rows
         val wears=rows.mapNotNull { it.wearSessionId }.distinct()
         val unknown=rows.count { it.wearSessionId==null }
-        return "本机共 ${rows.size} 条血糖，涉及 ${wears.size} 个佩戴周期。包含 $unknown 条该来源下归属未知的记录。云端和已导出的备份会保留。"
+        return "本机共 ${rows.size} 条血糖，涉及 ${wears.size} 个佩戴周期，另有 ${selection.hidden.size} 个仅含采样的周期。包含 $unknown 条该来源下归属未知的记录。云端和已导出的备份会保留。"
     }
 
     suspend fun erase(context: Context?, db: HistoryDatabase, store: CgmProvenanceStore?,
@@ -89,9 +99,9 @@ internal object WearRemoval {
             }
             db.withTransaction {
                 val targets=names.toSet()
-                val rows = if (group==null) {
-                    deviceRows(dao,store,names)
-                } else dao.readings(requireNotNull(group.device),requireNotNull(selected))
+                val selection = if (group==null) deviceRows(dao,store,names) else
+                    Selection(group.device,dao.readings(requireNotNull(group.device),requireNotNull(selected)),emptySet())
+                val rows = selection.rows
                 if (group!=null) check(rows.size==group.count && rows.last().timestamp==group.lastMs)
                 val serials = (names+rows.map { it.sensorSerial }).toMutableSet()
                 val wears = rows.mapNotNullTo(hashSetOf()) { it.wearSessionId }
@@ -102,13 +112,7 @@ internal object WearRemoval {
                 val aliases=mutableSetOf<String>()
                 if (store!=null) {
                     val sql=store.readableDatabase
-                    if (whole) {
-                        for (serial in names) sql.rawQuery("""SELECT DISTINCT s.wear_id FROM samples s JOIN sample_aliases a
-                            ON a.sample_id=s.id WHERE a.alias=? AND s.wear_id IS NOT NULL""",arrayOf(serial)).use { c ->
-                            val visible=dao.groups().mapNotNull { it.wear }.toSet()
-                            while (c.moveToNext()) if (c.getString(0) !in visible) wears.add(c.getString(0))
-                        }
-                    }
+                    wears.addAll(selection.hidden)
                     for (wear in wears) {
                         aliases.addAll(store.sampleAliases(wear))
                         sql.rawQuery("""SELECT s.id,s.timestamp_ms,a.alias FROM samples s LEFT JOIN sample_aliases a
@@ -119,8 +123,8 @@ internal object WearRemoval {
                             }
                         }
                     }
-                    if (whole) for (serial in names) sql.rawQuery("""SELECT s.id,s.timestamp_ms FROM samples s
-                        JOIN sample_aliases a ON a.sample_id=s.id WHERE a.alias=? AND s.wear_id IS NULL""",arrayOf(serial)).use { c ->
+                    if (whole && selection.device!=null) for (serial in names) sql.rawQuery("""SELECT s.id,s.timestamp_ms FROM samples s
+                        JOIN sample_aliases a ON a.sample_id=s.id WHERE a.alias=? AND s.wear_id IS NULL AND s.device_id=?""",arrayOf(serial,selection.device)).use { c ->
                         while (c.moveToNext()) { sampleIds.add(c.getString(0)); markers.add(serial to c.getLong(1)) }
                     }
                 }
@@ -136,6 +140,7 @@ internal object WearRemoval {
                         db.historyDao().insertDeletedReadings(page.filterNot(retained::contains).map { DeletedHistoryReading(it,serial,now) })
                     }
                 }
+                dao.block(wears.map { WearBlock("w:$it") } + sampleIds.map { WearBlock("s:$it") })
                 sampleIds.toList().chunked(500).forEach { dao.deleteRevisions(it) }
                 wears.forEach { dao.deleteWearRevisions(it) }
                 if (whole) {
@@ -181,6 +186,27 @@ internal object WearRemoval {
             val spec=JSONObject(buffer.toString())
             val wears=spec.getJSONArray("wears").strings()
             val ids=spec.getJSONArray("samples").strings()
+            // Upgrade pending v35 tasks too. Commit the fence before removing any catalog evidence.
+            db.withTransaction {
+                dao.block(wears.map { WearBlock("w:$it") } + ids.map { WearBlock("s:$it") })
+                val late=wears.chunked(500).flatMap { dao.byWear(it) }
+                late.chunked(500).forEach { page ->
+                    dao.remove(page.map { it.id })
+                    db.historyDao().insertDeletedReadings(page.map {
+                        DeletedHistoryReading(it.timestamp,it.sensorSerial,System.currentTimeMillis())
+                    })
+                }
+                for ((serial,rows) in late.groupBy { it.sensorSerial }) {
+                    rows.chunked(400).forEach { part ->
+                        val minutes=part.map { ReadingDisplay.minuteOf(it.timestamp) }.distinct()
+                        val keep=db.historyDao().getExistingMinuteTimestampsForSensor(serial,minutes).toSet()
+                        val clear=minutes.filterNot(keep::contains)
+                        for (raw in listOf(false,true)) dao.invalidateDisplay(serial,clear,raw)
+                        dao.invalidateUncertainty(serial,part.map { it.timestamp }+clear)
+                    }
+                }
+                if (late.isNotEmpty()) wears.forEach { dao.deleteWearRevisions(it) }
+            }
             val folders=spec.getJSONArray("folders").strings()
             val times=spec.getJSONArray("times").let { arr -> List(arr.length()) { arr.getLong(it) }.toSet() }
             val p=prefs(context)

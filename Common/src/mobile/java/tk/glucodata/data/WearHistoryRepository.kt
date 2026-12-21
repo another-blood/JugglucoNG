@@ -72,6 +72,8 @@ internal class WearHistoryRepository(
         val versions = details.versions.associateBy { it.id }
         val target = versions[versionId] ?: throw ReplayUnavailable("找不到本周期使用过的参数版本")
         val inputs = catalog.inputs(device, wear)
+        if (dao.blocked(inputs.map { "s:${it.id}" }).isNotEmpty())
+            throw ReplayUnavailable("本周期有已删除的采样，无法完整重放，已保留原值")
         if (inputs.any { it.time < start || it.time >= (details.end ?: Long.MAX_VALUE) })
             throw ReplayUnavailable("采样跨越周期边界，无法安全重算")
         val rows = dao.readings(device, wear)

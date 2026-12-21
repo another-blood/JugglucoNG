@@ -952,8 +952,8 @@ fun ExpressiveSettingsScreen(
                         if (result.isSuccess) {
                             Toast.makeText(
                                 context,
-                                if (result.getOrThrow().protectedSettings) "保留本机设置和校准，日志仅补缺"
-                                else context.getString(R.string.settings_import_successful),
+                                (if (result.getOrThrow().protectedSettings) "保留本机设置和校准"
+                                else context.getString(R.string.settings_import_successful)) + " · " + result.getOrThrow().journalReport,
                                 Toast.LENGTH_LONG
                             ).show()
                             if (!result.getOrThrow().protectedSettings) context.findActivity()?.fullRestart()
@@ -1905,7 +1905,9 @@ private fun backupPreview(uri: android.net.Uri): Pair<String,Boolean> {
     val preview by produceState("正在检查备份…" to false,uri) {
         value = withContext(Dispatchers.IO) {
             tk.glucodata.data.ExportPackageExporter.validateBackup(context,uri).fold({ summary ->
-                val policy=if (tk.glucodata.data.ExportPackageExporter.protectedDestination(context))
+                val policy=if (summary.canResume)
+                    "这是上次中断的同一份备份。确认后将核对已导入历史，补齐未完成的设置和校准。若本机已有更改，将保留本机数据。"
+                else if (tk.glucodata.data.ExportPackageExporter.protectedDestination(context))
                     "保留本机设置、活动校准和同一采样已有的值。历史和日志只补缺。"
                 else "合并历史和日志，恢复所选设置。设备需重新连接确认佩戴，旧探头参数不会自动启用。"
                 ("血糖 ${summary.historyReadings} 条 · 日志 ${summary.journalEntries} 条 · 校准 ${summary.calibrations} 条\n"+

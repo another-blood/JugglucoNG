@@ -46,17 +46,36 @@ internal object MQWearRecovery {
     fun request(c: Context,id: String) = Request(id,generation(c,id),prefs(c).getString("mq_wear_$id",null),
         MQRegistry.loadSnapshotId(c,id))
 
+    fun rejected(c: Context,id: String) = prefs(c).contains("mq_rejected_start_$id")
     fun waiting(c: Context, id: String) = prefs(c).contains(pending(id))
 
     /** Called before changing the QR or any state used by the live calculator. */
     @Synchronized fun stage(c: Context, id: String, cfg: MQBootstrapConfig, qr: String?): Boolean {
-        if (cfg.snapshotId == null && cfg.sensorStartAtMs == null) return false
+        val p = prefs(c)
+        val previous = p.getString(pending(id),null)?.let { JSONObject(it) }
+        if (cfg.snapshotId == null && cfg.sensorStartAtMs == null) {
+            if (previous==null) return false
+            // A detached QR lookup cannot identify a patch. Only enrich the exact
+            // candidate that already carried this QR, never the live coefficients.
+            if (!qr.isNullOrBlank() && previous.optString("qr")==qr &&
+                cfg.qrSeedFingerprint==tk.glucodata.CgmProvenanceStore.digest(qr) &&
+                cfg.sensitivity?.let { it.isFinite() && it>0f }==true) {
+                previous.put("seed",cfg.qrSeedFingerprint).put("sensitivity",cfg.sensitivity)
+                cfg.algorithmVersion?.let { previous.put("algorithm",it) }
+                cfg.packages?.let { previous.put("packages",it) }
+                cfg.multiplier?.let { previous.put("multiplier",it) }
+                check(p.edit().putString(pending(id),previous.toString())
+                    .putLong("mq_epoch_$id",generation(c,id)+1).commit())
+            }
+            return true
+        }
         if (MQRegistry.loadLocalResetPending(c,id)) return true
         val start = cfg.sensorStartAtMs?.takeIf { it > 0 } ?: return true
         val old = origin(c, id)
         if (old > 0 && start < old - TOLERANCE) return true
-        val p = prefs(c)
+        if (p.getLong("mq_rejected_start_$id",0L)==start) return true
         if (old > 0 && abs(start - old) <= TOLERANCE && p.contains("mq_wear_$id")) {
+            if (previous!=null) return true
             if (!qr.isNullOrBlank() && cfg.qrSeedFingerprint==tk.glucodata.CgmProvenanceStore.digest(qr) &&
                 cfg.sensitivity?.let { it.isFinite() && it > 0f }==true && qr!=MQRegistry.loadQrContent(c,id)) {
                 MQRegistry.saveQrContent(c,id,qr)
@@ -76,7 +95,6 @@ internal object MQWearRecovery {
             .put("packet",cfg.restoredPacketIndex).put("sensitivity",cfg.sensitivity)
             .put("algorithm",cfg.algorithmVersion).put("packages",cfg.packages)
             .put("multiplier",cfg.multiplier).put("seed",cfg.qrSeedFingerprint).put("qr",qr)
-        val previous = p.getString(pending(id),null)?.let { JSONObject(it) }
         if (previous != null && previous.getLong("start") >= start) return true
         val editor = p.edit().putString(pending(id),proposal.toString())
             .putLong("mq_epoch_$id",generation(c,id)+1)
@@ -111,6 +129,8 @@ internal object MQWearRecovery {
         val hasWear = p.contains("mq_wear_$id") || old > 0 && abs(start-old)>TOLERANCE
         if (hasWear && abs(old-estimate)<=TOLERANCE) {
             // A newer snapshot alone must not stall the original, still streaming patch.
+            candidate.remove("otherIndex")
+            candidate.remove("seen")
             val prior=candidate.optInt("oldIndex",-1)
             val elapsed=at-candidate.optLong("oldAt",0)
             if (prior>0 && index>prior && elapsed>=STEP/2 && abs(elapsed-(index-prior)*STEP)<=STEP) {
@@ -119,8 +139,29 @@ internal object MQWearRecovery {
                 candidate.put("oldIndex",index).put("oldAt",at).toString()).commit())
             return Decision.CONTINUE
         }
-        if (abs(start-estimate)>TOLERANCE || at<start || at-start>MQProfileResolver.resolve().ratedLifetimeMs())
+        val lifetime=MQProfileResolver.resolve().ratedLifetimeMs()
+        if (at-estimate>lifetime) return Decision.WAIT
+        if (abs(start-estimate)>TOLERANCE || at<start || at-start>lifetime || candidate.optInt("packet",-1)>index) {
+            // No adoption on a single outlier, repeated frame or history packet. Two
+            // coherent live bursts disprove this cloud candidate. Keep at most one
+            // prior burst, and do not reuse a cursor, QR or K/B from either patch.
+            val prior=candidate.optInt("otherIndex",-1)
+            val elapsed=at-candidate.optLong("otherAt",0)
+            if (prior>0 && index>prior && elapsed>=STEP/2 && abs(elapsed-(index-prior)*STEP)<=STEP) {
+                val local=JSONObject().put("frame",candidate.optString("otherFrame"))
+                return adopt(c,id,local,old,estimate,at,rejected=start)
+            }
+            if (prior!=index) {
+                candidate.remove("seen")
+                candidate.remove("frame")
+                candidate.put("otherIndex",index).put("otherAt",at)
+                    .put("otherFrame",payload?.let { Base64.encodeToString(it,Base64.NO_WRAP) })
+                check(p.edit().putString(pending(id),candidate.toString()).commit())
+            }
             return Decision.WAIT
+        }
+        candidate.remove("otherIndex")
+        candidate.remove("otherFrame")
         if (hasWear) {
             val prior = candidate.optInt("seen",-1)
             val elapsed = at - candidate.optLong("at",0)
@@ -131,8 +172,15 @@ internal object MQWearRecovery {
                 return Decision.WAIT
             }
         }
-        if (candidate.optInt("packet",-1)>index) return Decision.WAIT
+        return adopt(c,id,candidate,old,start,at)
+    }
+
+    private fun adopt(c: Context,id: String,candidate: JSONObject,old: Long,start: Long,
+                      at: Long,rejected: Long?=null): Decision {
+        val p=prefs(c)
         val editor = p.edit()
+        if (rejected!=null) editor.putLong("mq_rejected_start_$id",rejected)
+        else editor.remove("mq_rejected_start_$id")
         val priorWear = p.getString("mq_wear_$id",null)
         if (priorWear != null) {
             editor.putString("mq_archive_$priorWear",JSONObject().put("start",old)

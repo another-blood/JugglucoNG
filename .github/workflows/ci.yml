@@ -15,9 +15,9 @@ name: CI
 
 on:
   pull_request:
-    branches: [main]
+    branches: [main, "custom/main"]
   push:
-    branches: [main]
+    branches: [main, "custom/main"]
   workflow_dispatch:
 
 permissions:
@@ -64,6 +64,7 @@ jobs:
           ./gradlew \
             :Common:testMobileDebugUnitTest \
             :Common:testWearDebugUnitTest \
+            -PmodernWear=true -PsamsungHealthEnabled=false \
             --stacktrace
 
       # T0.3 (plan §2.3): the hard gate is the JUnit tests in Common/src/test/java/tk/glucodata/
@@ -130,6 +131,7 @@ jobs:
             :Common:assembleWearDebug \
             :Common:assembleMobileRelease \
             :Common:assembleWearRelease \
+            -PmodernWear=true -PsamsungHealthEnabled=false \
             -PjugglucoAbi=arm64-v8a \
             --stacktrace
 

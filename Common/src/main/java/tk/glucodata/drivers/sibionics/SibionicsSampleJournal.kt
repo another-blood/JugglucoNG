@@ -123,6 +123,22 @@ internal class SibionicsSampleJournal(
     }
 
     /** Browsing old wears must never truncate, compact or update a live journal. */
+    /** Redact every occurrence, including superseded append-only records. Never modify
+     * the live journal. A partial or corrupt file cannot be safely filtered. */
+    internal fun backupBytes(excluded: Set<Long>): ByteArray? {
+        val bytes=file.readBytes()
+        if (excluded.isEmpty()) return bytes
+        if (bytes.size % RECORD_SIZE != 0) return null
+        val output=java.io.ByteArrayOutputStream(bytes.size)
+        DataInputStream(bytes.inputStream()).use { input ->
+            for (offset in bytes.indices step RECORD_SIZE) {
+                val sample=readRecord(input) ?: return null
+                if (sample.timestampMs !in excluded) output.write(bytes,offset,RECORD_SIZE)
+            }
+        }
+        return output.toByteArray().takeIf { it.isNotEmpty() }
+    }
+
     internal fun readOnlySnapshot(): List<SibionicsSourceSample> {
         if (file.length() % RECORD_SIZE != 0L) return emptyList()
         val result = TreeMap<Int, SibionicsSourceSample>()

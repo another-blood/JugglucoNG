@@ -11,6 +11,8 @@ import org.json.JSONArray
 import org.json.JSONObject
 import tk.glucodata.BuildConfig
 import tk.glucodata.Natives
+import tk.glucodata.data.journal.JournalRestore
+import tk.glucodata.data.journal.JournalMerge
 import tk.glucodata.data.journal.JournalEntryEntity
 import tk.glucodata.data.journal.CloneJournalTombstoneEntity
 import tk.glucodata.data.journal.CloneJournalIdentity
@@ -39,7 +41,8 @@ object SettingsExporter {
         val journalEntries: Int = 0,
         val journalInsulinPresets: Int = 0,
         val journalFoods: Int = 0,
-        val protectedSettings: Boolean = false
+        val protectedSettings: Boolean = false,
+        val journalReport: String = ""
     )
 
     internal data class ValidationSummary(
@@ -49,12 +52,6 @@ object SettingsExporter {
         val journalEntries: Int,
         val journalInsulinPresets: Int,
         val journalFoods: Int
-    )
-
-    private data class JournalImportSummary(
-        val entries: Int = 0,
-        val insulinPresets: Int = 0,
-        val foods: Int = 0
     )
 
     suspend fun exportToJson(context: Context, uri: Uri): Result<Unit> {
@@ -206,9 +203,10 @@ object SettingsExporter {
             preferenceValues = preferencesSummary.second,
             nativeFiles = nativeFileCount,
             journalEntries = journalSummary.entries,
-            journalInsulinPresets = journalSummary.insulinPresets,
+            journalInsulinPresets = journalSummary.presets,
             journalFoods = journalSummary.foods,
-            protectedSettings = protect
+            protectedSettings = protect,
+            journalReport = journalSummary.label()
         )
     }
 
@@ -250,12 +248,13 @@ object SettingsExporter {
 
         prefFiles.forEach { file ->
             val name = file.name.removeSuffix(".xml")
+            if (name=="wear_restore_receipt") return@forEach
             val values = JSONObject()
             context.getSharedPreferences(name, Context.MODE_PRIVATE)
                 .all
                 .toSortedMap()
                 .forEach { (key, value) ->
-                    values.put(key, preferenceEntry(value))
+                    if (!key.contains("anytime_raw_history_")) values.put(key, preferenceEntry(value))
                 }
 
             result.put(
@@ -264,7 +263,6 @@ object SettingsExporter {
                     .put("byteCount", file.length())
                     .put("lastModifiedEpochMillis", file.lastModified())
                     .put("values", values)
-                    .put("rawXmlBase64", encodeFile(file))
             )
         }
         return result
@@ -273,12 +271,16 @@ object SettingsExporter {
     private fun runtimeKey(key: String) =
         listOf("anytime_","sibionics_","mq_","aidex_").any { key.startsWith(it) }
 
+    // v3 carries verified replay inputs in the catalog. A whole raw cache may contain
+    // samples deleted from Room and must not be smuggled back in archived preferences.
+    // Older full backups can contain the only surviving archived replay inputs.
+    // Preserve these on import, never promote them to the live cache or emit them unfiltered.
     private fun archived(key: String) = key.contains("_archive_") || key.startsWith("anytime_qr_revision_")
 
     internal fun excludeLiveState(payload: JSONObject,includeArchives: Boolean) {
         val values=payload.optJSONObject("sharedPreferences")?.optJSONObject("tk.glucodata_preferences")
             ?.optJSONObject("values") ?: return
-        for (key in values.keySet()) if (runtimeKey(key) && !(includeArchives && archived(key))) values.remove(key)
+        for (key in values.keySet()) if (runtimeKey(key) && !(includeArchives && archived(key) && !key.contains("anytime_raw_history_"))) values.remove(key)
     }
 
     private fun importSharedPreferences(
@@ -288,6 +290,7 @@ object SettingsExporter {
         val importedNames = exportedPreferences.keySet()
         var importedValueCount = 0
         importedNames.sorted().forEach { name ->
+            if (name=="wear_restore_receipt") return@forEach
             val entry = exportedPreferences.optJSONObject(name) ?: return@forEach
             val values = entry.optJSONObject("values") ?: JSONObject()
             val editor = context.getSharedPreferences(name, Context.MODE_PRIVATE).edit()
@@ -476,26 +479,19 @@ object SettingsExporter {
             )
     }
 
-    private suspend fun importJournalData(context: Context, journalData: JSONObject?): JournalImportSummary {
-        if (journalData == null) return JournalImportSummary()
+    private suspend fun importJournalData(context: Context, journalData: JSONObject?): JournalMerge {
+        if (journalData == null) return JournalMerge()
         val entries = journalData.optJSONArray("entries").toJournalEntries()
         val insulinPresets = journalData.optJSONArray("insulinPresets").toInsulinPresets()
-        val hasFoods = journalData.has("foods")
         val foods = journalData.optJSONArray("foods").toFoods()
         val cloneTombstones = journalData.optJSONArray("cloneTombstones").toCloneTombstones()
         val journalDao = HistoryDatabase.getInstance(context).journalDao()
 
-        val added=HistoryDatabase.getInstance(context).withTransaction {
-            if (hasFoods) journalDao.insertFoodsIfAbsent(foods)
-            journalDao.insertPresetsIfAbsent(insulinPresets)
-            journalDao.insertTombstonesIfAbsent(cloneTombstones)
-            journalDao.insertEntriesIfAbsent(entries).count { it!=-1L }
+        return HistoryDatabase.getInstance(context).withTransaction {
+            val inUse=journalDao.getEntries().mapTo(hashSetOf()) { it.id }
+            journalDao.insertTombstonesIfAbsent(cloneTombstones.filterNot { it.entryId in inUse })
+            JournalRestore.merge(journalDao,entries,foods,insulinPresets)
         }
-        return JournalImportSummary(
-            entries = added,
-            insulinPresets = insulinPresets.size,
-            foods = if (hasFoods) foods.size else 0
-        )
     }
 
     private fun JournalEntryEntity.toJson(): JSONObject {
@@ -588,7 +584,7 @@ object SettingsExporter {
                         sourceRecordId = item.optNullableString("sourceRecordId"),
                         recoveryId = CloneJournalIdentity.normalizeRecoveryId(
                             item.optNullableString("recoveryId")
-                        ) ?: CloneJournalIdentity.newRecoveryId(),
+                        ),
                         createdAt = item.optLong("createdAt", item.getLong("timestamp")),
                         updatedAt = item.optLong("updatedAt", item.getLong("timestamp")),
                         insulinCurveJsonSnapshot = item.optNullableString("insulinCurveJsonSnapshot"),

@@ -14,6 +14,17 @@ data class WearRevision(
 @Entity(tableName = "wear_cleanup")
 data class WearCleanup(@PrimaryKey val id: String, val targets: String)
 
+/** Stable IDs only. A new probe on the same transmitter always has a different wear key. */
+@Entity(tableName = "wear_blocks")
+data class WearBlock(@PrimaryKey val target: String)
+
+internal fun HistoryReading.blockKeys() = listOfNotNull(
+    wearSessionId?.let { "w:$it" }, cgmSampleId?.let { "s:$it" }
+)
+
+internal suspend fun WearHistoryDao.blocked(keys: Collection<String>) =
+    keys.distinct().chunked(500).flatMap { blockedPage(it) }.toHashSet()
+
 data class WearGroup(
     val device: String?, val wear: String?, val serial: String, val count: Int,
     val firstMs: Long, val lastMs: Long, val versions: Int,
@@ -21,6 +32,19 @@ data class WearGroup(
 
 @Dao
 interface WearHistoryDao {
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun block(keys: List<WearBlock>)
+
+    @Query("SELECT target FROM wear_blocks WHERE target LIKE 's:%'")
+    suspend fun removedSamples(): List<String>
+
+    @Query("SELECT target FROM wear_blocks WHERE target IN (:keys)")
+    suspend fun blockedPage(keys: List<String>): List<String>
+
+    @Query("SELECT * FROM history_readings WHERE wearSessionId IN (:wears)")
+    suspend fun byWear(wears: List<String>): List<HistoryReading>
+
+
     @Query("SELECT * FROM wear_revisions WHERE sampleId IN (:ids) ORDER BY id")
     suspend fun revisionsFor(ids: List<String>): List<WearRevision>
 

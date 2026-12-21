@@ -18,9 +18,9 @@ interface JournalDao {
     @androidx.room.Insert(onConflict = androidx.room.OnConflictStrategy.IGNORE)
     suspend fun insertEntriesIfAbsent(entries: List<JournalEntryEntity>): List<Long>
     @androidx.room.Insert(onConflict = androidx.room.OnConflictStrategy.IGNORE)
-    suspend fun insertPresetsIfAbsent(entries: List<JournalInsulinPresetEntity>)
+    suspend fun insertPresetsIfAbsent(entries: List<JournalInsulinPresetEntity>): List<Long>
     @androidx.room.Insert(onConflict = androidx.room.OnConflictStrategy.IGNORE)
-    suspend fun insertFoodsIfAbsent(entries: List<JournalFoodEntity>)
+    suspend fun insertFoodsIfAbsent(entries: List<JournalFoodEntity>): List<Long>
 
     @Query("SELECT * FROM journal_entries ORDER BY timestamp DESC, id DESC")
     fun observeEntries(): Flow<List<JournalEntryEntity>>

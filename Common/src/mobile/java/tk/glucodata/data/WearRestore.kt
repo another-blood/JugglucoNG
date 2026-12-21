@@ -63,22 +63,30 @@ internal object WearRestore {
         var skipped=0
         val seen=hashMapOf<Pair<String,Long>,HistoryReading>()
         val seenIds=hashSetOf<String>()
+        val blocks=wear.blocked(rows.flatMap { it.blockKeys() } +
+            source?.tables?.get("samples").orEmpty().map { "s:${it.getString("id")}" })
+        val duplicates=mutableMapOf<String,HistoryReading>()
         val eligible=rows.filter { r ->
             val key=r.sensorSerial to r.timestamp
             val before=existing[key] ?: r.cgmSampleId?.let(byId::get) ?: seen[key]
             when {
-                key in deleted -> { skipped++; false }
+                key in deleted || r.blockKeys().any(blocks::contains) -> { skipped++; false }
                 before!=null -> {
                     if (before.value==r.value && before.rawValue==r.rawValue &&
                         before.cgmSampleId==r.cgmSampleId && before.parameterVersionId==r.parameterVersionId &&
-                        before.timestamp==r.timestamp && before.wearSessionId==r.wearSessionId) repeats++ else conflicts++
+                        before.timestamp==r.timestamp && before.wearSessionId==r.wearSessionId && before.probeQrId==r.probeQrId) {
+                        repeats++
+                        if (r.cgmSampleId!=null && byId[r.cgmSampleId]==before)
+                            duplicates[r.cgmSampleId]=before
+                    } else conflicts++
                     false
                 }
                 r.cgmSampleId!=null && !seenIds.add(r.cgmSampleId) -> { conflicts++; false }
                 else -> { seen[key]=r; true }
             }
         }
-        val accepted=if (source==null || eligible.isEmpty()) eligible else WearBackup.merge(store,source,eligible,deleted)
+        val accepted=if (source==null || (eligible.isEmpty() && duplicates.isEmpty())) eligible
+            else WearBackup.merge(store,source,eligible,deleted,blocks,duplicates)
         conflicts += eligible.size-accepted.size
         if (accepted.isNotEmpty()) {
             check(dao.insertAllIgnoring(accepted).all { it!=-1L })

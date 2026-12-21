@@ -14,6 +14,8 @@ import kotlinx.coroutines.sync.withLock
 import tk.glucodata.data.calibration.CalibrationDatabase
 import tk.glucodata.data.calibration.CalibrationEntity
 import tk.glucodata.data.calibration.CalibrationManager
+import tk.glucodata.data.journal.JournalRestore
+import tk.glucodata.data.journal.JournalMerge
 import tk.glucodata.data.journal.JournalEntryEntity
 import tk.glucodata.data.journal.CloneJournalIdentity
 import tk.glucodata.data.journal.JournalFoodEntity
@@ -78,7 +80,8 @@ object ExportPackageExporter {
         val journalEntries: Int,
         val journalFoods: Int,
         val insulinPresets: Int,
-        val calibrations: Int
+        val calibrations: Int,
+        val canResume: Boolean = false
     )
 
     enum class ImportFileType {
@@ -96,6 +99,8 @@ object ExportPackageExporter {
 
     private data class HistoryImportSummary(
         val readings: Int = 0,
+        val journal: JournalMerge = JournalMerge(),
+        val matched: Boolean = false,
         val journalEntries: Int = 0,
         val journalFoods: Int = 0,
         val insulinPresets: Int = 0,
@@ -154,7 +159,11 @@ object ExportPackageExporter {
     suspend fun validateBackup(context: Context, uri: Uri): Result<BackupValidationSummary> {
         val appContext = context.applicationContext
         return withContext(Dispatchers.IO) {
-            runCatching { validateBackupPayload(readPayload(appContext, uri)) }
+            runCatching {
+                val payload=readPayload(appContext,uri)
+                val checked=validateBackupPayload(payload)
+                checked.copy(canResume=HistoryRestoreTask.canFinish(appContext,payload))
+            }
         }
     }
 
@@ -288,30 +297,50 @@ object ExportPackageExporter {
                 }
 
                 validateExportPackagePayload(payload)
-                val protect = protectedDestination(appContext)
-                val historySummary = payload.optJSONObject("history")?.let { history ->
-                    importHistorySection(appContext,history,schemaVersion,protect)
-                } ?: HistoryImportSummary()
-                val settingsResult = payload.optJSONObject("settings")?.takeUnless { protect }?.let { settings ->
-                    SettingsExporter.importPayload(appContext,settings).getOrThrow()
+                wearMaintenance.withLock {
+                    resumeHistoryLocked(appContext)
+                    importPackageLocked(appContext,payload,schemaVersion)
                 }
-                val calibrationCount = payload.optJSONObject("calibrations")?.let { calibrations ->
-                    importCalibrationSection(appContext, calibrations, protect || WearRestore.protectRuntime(appContext))
-                } ?: 0
-
-                ImportSummary(
-                    settingsImported = settingsResult != null,
-                    historyReadings = historySummary.readings,
-                    journalEntries = historySummary.journalEntries,
-                    journalFoods = historySummary.journalFoods,
-                    insulinPresets = historySummary.insulinPresets,
-                    calibrations = calibrationCount,
-                    restartRequired = settingsResult != null,
-                    historyDisplaySerial = historySummary.displaySerial,
-                    report = historySummary.report ?: if (protect) "已保留本机设置和活动校准" else null
-                )
             }
         }
+    }
+
+    private suspend fun importPackageLocked(context: Context,payload: JSONObject,version: Int): ImportSummary {
+        val retry=HistoryRestoreTask.canFinish(context,payload)
+        val protect=protectedDestination(context)
+        val history=payload.optJSONObject("history")
+        val summary=history?.let {
+            // Keep the original receipt until ALL user-requested sections finish.
+            // A retry must never re-enqueue a remote deletion or replay a live driver.
+            importHistoryLocked(context,it,version,protect,payload,retry)
+        } ?: HistoryImportSummary()
+        val canContinue=retry && summary.matched && summary.readings==0 && summary.journalEntries==0 &&
+            HistoryRestoreTask.canFinish(context,payload)
+        val guarded=(protect && !canContinue) || WearRestore.protectRuntime(context) ||
+            (history!=null && (!summary.matched ||
+                HistoryDatabase.getInstance(context).historyDao().getCount()!=history.getJSONArray("readings").length() ||
+                CalibrationDatabase.getInstance(context).calibrationDao().getAllSync().isNotEmpty()))
+        if (canContinue) restoreBoundaries(context,history!!,version)
+        val settings=payload.optJSONObject("settings")?.takeUnless {
+            guarded || (canContinue && HistoryRestoreTask.settingsDone(context))
+        }?.let {
+            val applied=SettingsExporter.importPayload(context,it).getOrThrow()
+            if (history!=null && !applied.protectedSettings) HistoryRestoreTask.markSettingsDone(context)
+            applied.takeUnless { it.protectedSettings }
+        }
+        val calibrationCount=payload.optJSONObject("calibrations")?.let {
+            importCalibrationSection(context,it,guarded || WearRestore.protectRuntime(context),
+                if (history!=null) summary.journal.entryIds else null)
+        } ?: 0
+        if (history!=null && (!protect || retry)) HistoryRestoreTask.clearReceipt(context)
+        val status=when {
+            guarded -> "保留本机设置和活动校准"
+            canContinue -> "已续完同一备份，校准新增 $calibrationCount"
+            else -> null
+        }
+        return ImportSummary(settings!=null,summary.readings,summary.journalEntries,summary.journalFoods,
+            summary.insulinPresets,calibrationCount,settings!=null,summary.displaySerial,
+            listOfNotNull(summary.report,status).joinToString(" · ").ifBlank { null })
     }
 
     /**
@@ -331,7 +360,10 @@ object ExportPackageExporter {
                 }
                 val history = payload.optJSONObject("history") ?: return@runCatching null
                 validateExportPackagePayload(payload)
-                val summary = importHistorySection(appContext,history,schemaVersion,protectedDestination(appContext))
+                val summary = wearMaintenance.withLock {
+                    resumeHistoryLocked(appContext)
+                    importHistoryLocked(appContext,history,schemaVersion,protectedDestination(appContext))
+                }
                 HistoryOnlyImport(summary.readings,summary.displaySerial,summary.report)
             }
         }
@@ -483,13 +515,13 @@ object ExportPackageExporter {
                 val displays = BackupDisplay(all,database.readingDisplayDao().getAllSince(first))
                 val catalog = WearBackup.snapshot(context,database,CgmProvenance.store(context),rows,startMillis,
                     maxOf(endMillis,rows.maxOfOrNull { it.timestamp } ?: endMillis))
-                Triple(rows,displays,catalog)
+                Triple(rows,displays,catalog) to database.historyDao().getDeletedReadingsSince(0)
             }
         }
-        val (readings,displays,catalog) = snapshot
+        val (readings,displays,catalog) = snapshot.first
         val recorded = readings.mapNotNull(displays::owner).map(WearRestore::encodeDisplay)
         catalog.getJSONObject("counts").put("displays",recorded.size)
-        val deletedReadings = database.historyDao().getDeletedReadingsSince(startMillis)
+        val deletedReadings = snapshot.second.filter { it.deletedAt >= startMillis }
         val journalEntries = if (startMillis > 0L) {
             database.journalDao().getEntriesBetween(startMillis, endMillis)
         } else {
@@ -558,7 +590,7 @@ object ExportPackageExporter {
                 }
             )
             // A limited export must not include a whole raw journal from outside its window.
-            .put("sensorSourceJournals", if (historyDays==null) buildSensorSourceJournals(context) else JSONObject()) to HistorySummary(
+            .put("sensorSourceJournals", if (historyDays==null) buildSensorSourceJournals(context,snapshot.second) else JSONObject()) to HistorySummary(
             readings = readings.size,
             journalEntries = journalEntries.size,
             journalFoods = foods.size,
@@ -566,14 +598,25 @@ object ExportPackageExporter {
         )
     }
 
-    private fun buildSensorSourceJournals(context: Context): JSONObject {
+    private fun buildSensorSourceJournals(context: Context, deleted: List<DeletedHistoryReading>): JSONObject {
         val result = JSONObject()
+        val excluded=mutableMapOf<String,MutableSet<Long>>()
+        val prefs=context.getSharedPreferences("tk.glucodata_preferences",0)
+        for ((serial,rows) in deleted.groupBy { it.sensorSerial }) {
+            val aliases=listOfNotNull(serial,serial.removePrefix("SIBI:"),prefs.getString("sibionics_journal_key_$serial",null))
+            for (alias in aliases) {
+                val folder=tk.glucodata.CgmProvenanceStore.digest(alias).take(24)
+                excluded.getOrPut(folder) { hashSetOf() }.addAll(rows.map { it.timestamp })
+            }
+        }
         SibionicsSourceJournalBackup.collect(context.filesDir).forEach { (relativePath, file) ->
+            val bytes=tk.glucodata.drivers.sibionics.SibionicsSampleJournal(file)
+                .backupBytes(excluded[file.parentFile?.name].orEmpty()) ?: return@forEach
             result.put(
                 relativePath,
                 JSONObject()
-                    .put("byteCount", file.length())
-                    .put("base64", android.util.Base64.encodeToString(file.readBytes(), android.util.Base64.NO_WRAP))
+                    .put("byteCount", bytes.size)
+                    .put("base64", android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP))
             )
         }
         return result
@@ -688,13 +731,13 @@ object ExportPackageExporter {
             CalibrationDatabase.getInstance(context).calibrationDao().getAllSync().isNotEmpty()
     }
 
-    private suspend fun importHistorySection(
-        context: Context, history: JSONObject, version: Int, protect: Boolean
-    ): HistoryImportSummary = wearMaintenance.withLock {
-        resumeHistoryLocked(context)
+    private suspend fun importHistoryLocked(
+        context: Context, history: JSONObject, version: Int, protect: Boolean,
+        full: JSONObject?=null, retry: Boolean=false
+    ): HistoryImportSummary {
         check(HistoryDatabase.getInstance(context).wearHistoryDao().pending().isEmpty()) { "清理尚未完成" }
-        HistoryRestoreTask.stage(context,version,history)
-        restoreLocked(context,history,version,protect).also { HistoryRestoreTask.complete(context) }
+        HistoryRestoreTask.stage(context,version,history,clean=full!=null && !protect,full=full,continuing=retry || protect)
+        return restoreLocked(context,history,version,protect).also { HistoryRestoreTask.complete(context) }
     }
 
     internal suspend fun resumeHistoryLocked(context: Context) {
@@ -702,6 +745,19 @@ object ExportPackageExporter {
         val task=HistoryRestoreTask.read(context)
         restoreLocked(context,task.getJSONObject("history"),task.getInt("schemaVersion"),true)
         HistoryRestoreTask.complete(context)
+    }
+
+    private suspend fun restoreBoundaries(context: Context,history: JSONObject,version: Int) {
+        if (version<3 || WearRestore.protectRuntime(context)) return
+        val store=CgmProvenance.store(context)
+        val dao=HistoryDatabase.getInstance(context).wearHistoryDao()
+        val incoming=history.getJSONArray("readings").objects().mapNotNullTo(hashSetOf()) { it.ref("cgmSampleId") }
+        incoming.chunked(500).flatMap { dao.bySample(it) }.filter { it.wearSessionId!=null }
+            .distinctBy { it.sensorSerial to it.wearSessionId }.forEach { row ->
+                val wear=store.entity("wears",row.wearSessionId)
+                if (wear!=null && wear.ref("device_id")==row.cgmDeviceId && !store.hasWindowConflict(row.wearSessionId!!))
+                    tk.glucodata.WearCalibrationBoundary.begin(context,row.sensorSerial,wear.getLong("start_ms"))
+            }
     }
 
     private suspend fun restoreLocked(
@@ -718,24 +774,11 @@ object ExportPackageExporter {
         val pendingJournalDeletes = history.optJSONArray("pendingJournalDeletes").toPendingJournalDeletes()
 
         val report = WearRestore.merge(database,CgmProvenance.store(context),catalog,readings,deletedReadings,displays)
-        if (!protect && !WearRestore.protectRuntime(context) && report.added>0 && catalog!=null) {
-            // Only immutable, accepted bindings can extend the software calibration boundaries.
-            val store=CgmProvenance.store(context)
-            val incoming=readings.mapNotNullTo(hashSetOf()) { it.cgmSampleId }
-            incoming.chunked(500).flatMap { database.wearHistoryDao().bySample(it) }
-                .filter { it.wearSessionId!=null }.distinctBy { it.sensorSerial to it.wearSessionId }.forEach { row ->
-                    val wear=store.entity("wears",row.wearSessionId)
-                    if (wear!=null && wear.ref("device_id")==row.cgmDeviceId && !store.hasWindowConflict(row.wearSessionId!!))
-                        tk.glucodata.WearCalibrationBoundary.begin(context,row.sensorSerial,wear.getLong("start_ms"))
-                }
-        }
+        if (!protect && !WearRestore.protectRuntime(context) && report.added>0 && catalog!=null &&
+            report.conflicts==0 && report.deleted==0) restoreBoundaries(context,history,version)
         val journal = database.journalDao()
-        val addedEntries = database.withTransaction {
-            journal.insertFoodsIfAbsent(foods)
-            journal.insertPresetsIfAbsent(insulinPresets)
-            journal.insertEntriesIfAbsent(entries).count { it!=-1L }
-        }
-        if (addedEntries>0) tk.glucodata.NightscoutUploadWake.afterJournalChange()
+        val merged=database.withTransaction { JournalRestore.merge(journal,entries,foods,insulinPresets) }
+        if (merged.entries>0) tk.glucodata.NightscoutUploadWake.afterJournalChange()
         if (!protect && pendingJournalDeletes.isNotEmpty()) {
             for (tombstone in pendingJournalDeletes) {
                 database.journalDao().enqueuePendingNightscoutDelete(tombstone)
@@ -749,23 +792,34 @@ object ExportPackageExporter {
             val inputs = catalog.tables.getValue("replay_inputs").mapTo(hashSetOf()) { it.getString("sample_id") }
             val groups = catalog.tables.getValue("samples").filter { !it.isNull("wear_id") }.groupBy { it.getString("wear_id") }
             val complete = groups.values.count { samples -> samples.all { it.getString("id") in inputs } }
-            " · 包内采样输入齐全 $complete/${groups.size} 个周期，重算前仍需预览"
+            val store=CgmProvenance.store(context)
+            val local=groups.count { (id,samples) ->
+                val device=store.entity("wears",id)?.ref("device_id") ?: return@count false
+                val available=store.inputs(device,id).filter { it.payload!=null }.mapTo(hashSetOf()) { it.id }
+                samples.all { it.getString("id") in available }
+            }
+            " · 采样输入齐全（包内 $complete，本机 $local，共 ${groups.size} 个周期），重算前仍需预览"
         }
         return HistoryImportSummary(
-            readings = report.added, journalEntries = addedEntries, journalFoods = foods.size,
-            insulinPresets = insulinPresets.size, displaySerial = report.latest,
-            report = report.copy(protectedSettings=protect).label()+inputSummary
+            readings = report.added, journal = merged,
+            matched = report.conflicts==0 && report.deleted==0 && merged.conflicts==0,
+            journalEntries = merged.entries, journalFoods = merged.foods,
+            insulinPresets = merged.presets, displaySerial = report.latest,
+            report = report.label()+" · "+merged.label()+inputSummary
         )
     }
 
     private suspend fun importCalibrationSection(
-        context: Context, calibrations: JSONObject, preserveActive: Boolean
+        context: Context, calibrations: JSONObject, preserveActive: Boolean, journalIds: Map<Long,Long>?
     ): Int {
         CalibrationManager.init(context)
         val dao = CalibrationDatabase.getInstance(context).calibrationDao()
         val known = dao.getAllSync().mapTo(hashSetOf()) { Triple(it.sensorId,it.timestamp,it.isRawMode) }
-        val rows = calibrations.optJSONArray("calibrations").toCalibrationEntities().filter {
-            !preserveActive && known.add(Triple(it.sensorId,it.timestamp,it.isRawMode))
+        val rows = calibrations.optJSONArray("calibrations").toCalibrationEntities().mapNotNull { point ->
+            if (preserveActive || !known.add(Triple(point.sensorId,point.timestamp,point.isRawMode))) return@mapNotNull null
+            val entry=point.journalEntryId ?: return@mapNotNull point
+            // Never silently attach a fingerstick to a different local entry.
+            point.copy(journalEntryId=journalIds?.get(entry) ?: return@mapNotNull null)
         }
         if (rows.isNotEmpty()) dao.insertAll(rows)
         if (preserveActive) return 0
@@ -1048,7 +1102,7 @@ object ExportPackageExporter {
                         sourceRecordId = item.optNullableString("sourceRecordId"),
                         recoveryId = CloneJournalIdentity.normalizeRecoveryId(
                             item.optNullableString("recoveryId")
-                        ) ?: CloneJournalIdentity.newRecoveryId(),
+                        ),
                         createdAt = item.optLong("createdAt", timestamp),
                         updatedAt = item.optLong("updatedAt", timestamp),
                         nsUploadedAt = item.optNullableLong("nsUploadedAt"),

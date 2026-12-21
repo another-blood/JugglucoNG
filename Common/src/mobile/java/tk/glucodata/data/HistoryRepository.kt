@@ -997,12 +997,13 @@ class HistoryRepository internal constructor(private val database: HistoryDataba
             }
         }
 
-        if (deletedBySensor.isEmpty()) {
-            return readings
-        }
+        // Rechecked inside both write transactions, including after a deferred cleanup.
+        val blocked = database.wearHistoryDao().blocked(readings.flatMap { it.blockKeys() })
+        if (deletedBySensor.isEmpty() && blocked.isEmpty()) return readings
 
         return readings.filterNot { reading ->
-            deletedBySensor[reading.sensorSerial]?.contains(reading.timestamp) == true
+            deletedBySensor[reading.sensorSerial]?.contains(reading.timestamp) == true ||
+                reading.blockKeys().any(blocked::contains)
         }
     }
 
@@ -2100,7 +2101,16 @@ class HistoryRepository internal constructor(private val database: HistoryDataba
                             )
                         }
                     )
+                    val ids = serials.flatMap { dao.getSensorReadingsAtTimestamps(it,listOf(timestamp)) }
+                        .mapNotNull { it.cgmSampleId }.distinct()
                     removedCount = dao.deleteReadingsAtTimestamp(serials, timestamp)
+                    val wear = database.wearHistoryDao()
+                    for (page in ids.chunked(500)) {
+                        val retained = wear.bySample(page).map { it.cgmSampleId }.toSet()
+                        val erased = page.filterNot { it in retained }
+                        wear.block(erased.map { WearBlock("s:$it") })
+                        if (erased.isNotEmpty()) wear.deleteRevisions(erased)
+                    }
                 }
                 UiRefreshBus.requestDataRefresh()
                 Log.d(TAG, "Deleted reading at $timestamp for serials=$serials removed=$removedCount")

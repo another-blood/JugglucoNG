@@ -497,6 +497,9 @@ class MQBleManager(
         Phase.DISCOVERING -> "Discovering services"
         Phase.STREAMING -> when {
             lastGlucoseAtMs > 0L -> "Connected"
+            MQWearRecovery.waiting(Applic.app,SerialNumber) -> "Verifying cloud session against live packets"
+            needsVendorBootstrap() && MQWearRecovery.rejected(Applic.app,SerialNumber) ->
+                "Cloud session mismatch. Check the current patch QR code"
             bootstrapFetchInFlight -> "Restoring vendor session"
             lastBootstrapFailure == MQBootstrapFailure.AUTH_EXPIRED -> "Need MQ login to restore session"
             lastBootstrapFailure == MQBootstrapFailure.SERVER -> "MQ bootstrap failed"
@@ -1848,6 +1851,11 @@ class MQBleManager(
                     clearVolatileSessionState()
                     restoreFromPersistence(Applic.app)
                     sensorstartmsec = sensorStartAtMs
+                    if (needsVendorBootstrap()) {
+                        lastBootstrapMessage = "实时佩戴与云端不符，等待本周期参数，请核对探头二维码"
+                        Log.w(TAG,lastBootstrapMessage)
+                        maybeRefreshBootstrapAsync(Applic.app,"verified-local-wear")
+                    }
                 }
                 MQWearRecovery.Decision.CONTINUE -> Unit
             }

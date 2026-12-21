@@ -64,6 +64,8 @@ internal object WearBackup {
         val ids = readings.mapNotNull { it.cgmSampleId }.distinct()
         val changes = ids.chunked(500).flatMap { room.wearHistoryDao().revisionsFor(it) }
         val wearIds = readings.mapNotNull { it.wearSessionId }.toSet()
+        val deleted=room.historyDao().getDeletedReadingsSince(0).mapTo(hashSetOf()) { it.sensorSerial to it.timestamp }
+        val excluded=room.wearHistoryDao().removedSamples().mapTo(hashSetOf()) { it.removePrefix("s:") }
         val tables = linkedMapOf<String,List<JSONObject>>()
         val db = store.readableDatabase
         // A single SQLite snapshot includes warm-up samples which have no Room glucose row.
@@ -74,11 +76,19 @@ internal object WearBackup {
             tables["aliases"] = db.select("aliases","device_id",devices)
             tables["wears"] = db.select("wears","id",wearIds)
             val timed = db.select("samples","wear_id",wearIds).filter { it.getLong("timestamp_ms") in since..through }
-            val samples = (timed + db.select("samples","id",readings.filter { it.wearSessionId == null }
+            val candidates = (timed + db.select("samples","id",readings.filter { it.wearSessionId == null }
                 .mapNotNull { it.cgmSampleId })).distinctBy { it.getString("id") }
+            val aliases=db.select("sample_aliases","sample_id",candidates.map { it.getString("id") })
+            // Older installations only have (alias, epoch) tombstones. Warm-up inputs have
+            // no main row either, so absence of a rendered value is not evidence of deletion.
+            val visible=ids.toHashSet()
+            for (a in aliases) if ((a.getString("alias") to a.getLong("timestamp_ms")) in deleted &&
+                a.getString("sample_id") !in visible) excluded.add(a.getString("sample_id"))
+            val samples=candidates.filterNot { it.getString("id") in excluded }
             tables["samples"] = samples
+            tables["sample_aliases"]=aliases.filterNot { it.getString("sample_id") in excluded }
             val keys = samples.map { it.getString("id") }
-            for (name in listOf("sample_aliases","replay_inputs","sample_revisions"))
+            for (name in listOf("replay_inputs","sample_revisions"))
                 tables[name] = db.select(name,"sample_id",keys)
             val versions = readings.mapNotNull { it.parameterVersionId } +
                 changes.flatMap { listOf(it.oldVersion,it.newVersion) } +
@@ -181,6 +191,15 @@ internal object WearBackup {
             .distinct().size==tables.getValue("sample_aliases").size)
         for (a in tables.getValue("sample_aliases")) require(a.ref("alias")!=null &&
             a.getLong("timestamp_ms")==samples.getValue(a.getString("sample_id")).getLong("timestamp_ms"))
+        // Current aliases may be reused. Only exact historical ownership at the sample
+        // instant can contradict a serial. An old alias absent from that map stays unknown.
+        val atTime=tables.getValue("sample_aliases").associate {
+            (it.getString("alias") to it.getLong("timestamp_ms")) to it.getString("sample_id")
+        }
+        for (row in rows) if (row.cgmSampleId!=null) {
+            val owner=atTime[row.sensorSerial to row.timestamp]
+            require(owner==null || owner==row.cgmSampleId) { "采样与同一时刻的传感器来源冲突" }
+        }
         val inputs = hashSetOf<String>()
         for (i in tables.getValue("replay_inputs")) require(i.ref("sample_id") in samples &&
             inputs.add(i.getString("sample_id")) && i.ref("payload")!=null)
@@ -197,7 +216,8 @@ internal object WearBackup {
     /** Merge append-only evidence first. A retried Room commit reuses identical immutable records.
      * An interrupted operation cannot grant rewrite permission or change an existing sample. */
     fun merge(store: CgmProvenanceStore, catalog: Catalog, eligible: List<HistoryReading>,
-              blocked: Set<Pair<String,Long>>): List<HistoryReading> = synchronized(store) {
+              blocked: Set<Pair<String,Long>>, blockedKeys: Set<String>,
+              duplicates: Map<String,HistoryReading>): List<HistoryReading> = synchronized(store) {
         val db = store.writableDatabase
         val tables = catalog.tables
         db.beginTransaction()
@@ -245,7 +265,8 @@ internal object WearBackup {
                 val device=devices[s.getString("device_id")] ?: continue
                 val time=s.getLong("timestamp_ms")
                 val local=old[id]
-                if (existingTimes[device to time]?.getString("id")?.let { it!=id }==true ||
+                if ("s:$id" in blockedKeys || "w:${s.ref("wear_id")}" in blockedKeys ||
+                    existingTimes[device to time]?.getString("id")?.let { it!=id }==true ||
                     aliases[id].orEmpty().any { a ->
                         val key = a.getString("alias") to time
                         key in blocked || keys[key]?.let { it!=id }==true
@@ -258,9 +279,19 @@ internal object WearBackup {
             val accepted = eligible.filter { it.cgmDeviceId !in badDevices &&
                 (it.cgmDeviceId==null || owners[it.sensorSerial]==null || owners[it.sensorSerial]==devices[it.cgmDeviceId]) && it.wearSessionId !in rejected &&
                 it.cgmSampleId !in bad }.map { it.copy(cgmDeviceId=it.cgmDeviceId?.let(devices::getValue)) }
+            // Identical, already local samples may anchor missing evidence. They never
+            // authorize modifying a reading, a revision, an existing input or a parameter.
+            val anchors=rows("samples").mapNotNull { s ->
+                val id=s.getString("id")
+                val local=duplicates[id] ?: return@mapNotNull null
+                val device=s.getString("device_id")
+                local.takeIf { id in old && id !in bad && device !in badDevices &&
+                    it.cgmDeviceId==devices[device] && it.wearSessionId==s.ref("wear_id") &&
+                    it.wearSessionId !in rejected && it.timestamp==s.getLong("timestamp_ms") }
+            }
             val keep = accepted.mapNotNull { it.cgmSampleId }.toSet()
-            val wears = accepted.mapNotNull { it.wearSessionId }.toSet()
-            val used = accepted.mapNotNull { it.cgmDeviceId }.toSet()
+            val wears = (accepted+anchors).mapNotNull { it.wearSessionId }.toSet()
+            val used = (accepted+anchors).mapNotNull { it.cgmDeviceId }.toSet()
             val samples = rows("samples").filter { s ->
                 val id=s.getString("id")
                 id !in bad && id !in old && (id in keep || (s.ref("wear_id") in wears &&
@@ -288,8 +319,14 @@ internal object WearBackup {
             val known = db.select("parameter_versions","id",versions).mapTo(hashSetOf()) { it.getString("id") }
             for (v in parameters) if (v.getString("id") !in known) insert("parameter_versions",v)
             for (s in samples) insert("samples",s,mapOf("device_id" to devices.getValue(s.getString("device_id"))))
-            for (table in listOf("sample_aliases","replay_inputs")) for (r in rows(table))
-                if (r.getString("sample_id") in newIds) insert(table,r)
+            for (r in rows("sample_aliases")) if (r.getString("sample_id") in newIds) insert("sample_aliases",r)
+            val repairable=old.filter { (id,s) -> id !in bad && s.ref("wear_id") in wears &&
+                (id !in catalog.explicit || id in keep || id in duplicates) }.keys
+            val knownInputs=db.select("replay_inputs","sample_id",repairable).mapTo(hashSetOf()) { it.getString("sample_id") }
+            for (r in rows("replay_inputs")) {
+                val id=r.getString("sample_id")
+                if (id in newIds || (id in repairable && id !in knownInputs)) insert("replay_inputs",r)
+            }
             for (r in revisions) insert("sample_revisions",r)
             for (id in used) WearWindows.closeOverlaps(db,id)
             db.setTransactionSuccessful()
