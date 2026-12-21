@@ -144,4 +144,13 @@ class CgmHistoryProvenanceTest {
         val remaining = db.readingDisplayDao().getBetween(0, Long.MAX_VALUE)
         assertEquals(displays.filterIndexed { i, _ -> i != 0 && i != 4 }.toSet(), remaining.toSet())
     }
+
+    @Test fun blockedWearCannotReachTheNativeMirrorThroughAnUntombstonedTimestamp() = fixture { db, repo, store ->
+        val serial = "ANY:AA:BB:CC:DD:EE:FF"
+        val late = evidence(store, serial, start + 60_123)
+        val wear = requireNotNull(late.binding?.wearId)
+        db.wearHistoryDao().block(listOf(WearBlock("w:$wear")))
+        assertTrue(repo.prepareCgmReadings(serial, listOf(late)).isEmpty())
+        assertEquals(0, db.historyDao().getCount())
+    }
 }

@@ -530,6 +530,14 @@ int main() {
     rateSource.polls[0] = {start, 0, 115, 0, NAN};
     assert(storeGlucoseStreamSample(&rateSource, rateSource.id.c_str(), start+300, 13, 0, 0,
                                    true, true, true, nullptr, true));
+    // A mirrored final value carries a storage flag. An identical replay must
+    // not rewind either export cursor or invalidate an in-flight HC snapshot.
+    rateSource.info.healthconnectiter = rateSource.info.nightiter = 6;
+    const auto token = healthconnect::snapshot(&rateSource.info.healthconnectiter, 0, 7);
+    assert(storeGlucoseStreamSample(&rateSource, rateSource.id.c_str(), start+300, 13, 0, 0,
+                                   true, true, true, nullptr, true));
+    assert(rateSource.info.nightiter == 6);
+    assert(healthconnect::advance(&rateSource.info.healthconnectiter, token, 7));
     assert(isnan(rateSource.polls[5].getchange()));
     auto rateData = span<const ScanData>(rateSource.polls, 12);
     assert(isnan(derivechangefrompolls(rateData, 5)));

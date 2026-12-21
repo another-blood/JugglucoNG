@@ -1582,7 +1582,10 @@ static bool storeGlucoseStreamSample(SensorGlucoseData *hist, const char *sensor
   uint16_t preservedTemp = 0;
   const ScanData *pollsbuf = hist->getPollsData();
   const int32_t previousGlucose = pollsbuf ? pollsbuf[lifeCount].g : 0;
-  const bool glucoseChanged = previousGlucose != mgVal;
+  // Compare like representations: replaying the same resolved reading is not a
+  // revision. A change of lane at the same magnitude still changes its meaning.
+  const int storedGlucose = mgVal | (primaryIsResolved ? ScanData::resolvedGlucoseFlag : 0);
+  const bool glucoseChanged = previousGlucose != storedGlucose;
   const bool fillsPollGap = pollsbuf && pollsbuf[lifeCount].g <= 0;
   // Check and write under the same lock as the live driver. Filtering a chunk
   // in Kotlin first would still let a live write be overwritten between them.
@@ -1612,7 +1615,6 @@ static bool storeGlucoseStreamSample(SensorGlucoseData *hist, const char *sensor
     LOGGER("cannot persist local Wear history provenance for %s\n", sensorId);
     return false;
   }
-  const int storedGlucose = mgVal | (primaryIsResolved ? ScanData::resolvedGlucoseFlag : 0);
   const bool stored =
       dexslots ? (quiet ? hist->savepollallIDsQuiet<300>(
                               timestamp, lifeCount, storedGlucose, 0, change,
@@ -1641,7 +1643,7 @@ static bool storeGlucoseStreamSample(SensorGlucoseData *hist, const char *sensor
     // Invalidate even if the revision is inside the current export chunk, where
     // rewinding the persisted cursor alone would not detect the race.
     healthconnect::glucoseWritten(&info->healthconnectiter, uint16_t(lifeCount),
-                                 previousGlucose, mgVal);
+                                 previousGlucose, storedGlucose);
   }
   if (backup) {
     if (rewindFrom) {

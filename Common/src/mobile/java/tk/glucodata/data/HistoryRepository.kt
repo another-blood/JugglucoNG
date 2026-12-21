@@ -866,11 +866,17 @@ class HistoryRepository internal constructor(private val database: HistoryDataba
             val removed = ids.flatMap { id -> samples.map { it.timestampMs }.chunked(500).flatMap {
                 dao.getDeletedTimestampsForSensor(id,it)
             } }.toSet()
-            samples.mapNotNull { sample ->
-                if (sample.timestampMs in removed) return@mapNotNull null
-                val incoming = CgmHistoryProvenance.row(serial, sample)
+            // Exclude blocked wear/sample ids before the native mirror sees this
+            // batch, even if an alias changed or a late packet moved by seconds.
+            val rows = samples.map { CgmHistoryProvenance.row(serial, it) }
+            val blocked = database.wearHistoryDao().blocked(rows.flatMap { it.blockKeys() })
+            samples.mapIndexedNotNull { index, sample ->
+                val incoming = rows[index]
+                if (sample.timestampMs in removed || incoming.blockKeys().any(blocked::contains)) {
+                    return@mapIndexedNotNull null
+                }
                 val bucket = buckets[sample.timestampMs / SENSOR_MINUTE_BUCKET_MS].orEmpty()
-                if (bucket.size > 1) return@mapNotNull null // Ambiguous historical aliases stay untouched.
+                if (bucket.size > 1) return@mapIndexedNotNull null // Ambiguous historical aliases stay untouched.
                 val existing = bucket.firstOrNull { it.timestamp == sample.timestampMs }
                 val actual = if (existing == null && bucket.isNotEmpty()) bucket.first()
                     else CgmHistoryProvenance.merge(existing, incoming, sample.binding?.allowHistoryRewrite == true, true)
