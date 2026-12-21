@@ -22,6 +22,8 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.selection.selectable
+import tk.glucodata.data.ExportPackageExporter.LegacyCalibrationUnit
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
@@ -990,8 +992,8 @@ fun ExpressiveSettingsScreen(
         val preview=backupPreview(uri)
         ConfirmActionDialog(
             title = stringResource(R.string.settings_import_confirm_title),
-            message = preview.first,
-            confirmEnabled = preview.second,
+            message = preview.message,
+            confirmEnabled = preview.ready,
             icon = Symbols.SettingsFilled,
             onConfirm = {
                 pendingSettingsImportUri = null
@@ -1024,16 +1026,36 @@ fun ExpressiveSettingsScreen(
         )
     }
     pendingExportPackageImportUri?.let { uri ->
-        val preview=backupPreview(uri)
+        val preview = backupPreview(uri)
+        var legacyUnit by remember(uri) { mutableStateOf<LegacyCalibrationUnit?>(null) }
         ConfirmActionDialog(
             title = stringResource(R.string.import_data_settings),
-            message = preview.first,
-            confirmEnabled = preview.second,
+            message = preview.message,
+            confirmEnabled = preview.ready && (preview.unlabelled == 0 || legacyUnit != null),
+            extraContent = {
+                if (preview.unlabelled > 0) {
+                    Text("有 ${preview.unlabelled} 条校准点未标注单位。请选择原设备记录时的单位，无法确定时请跳过。")
+                    for (unit in LegacyCalibrationUnit.entries) {
+                        val choose = { legacyUnit = unit }
+                        Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).selectable(
+                            selected = legacyUnit == unit, onClick = choose,
+                            role = androidx.compose.ui.semantics.Role.RadioButton,
+                        ), verticalAlignment = Alignment.CenterVertically) {
+                            RadioButton(selected = legacyUnit == unit, onClick = null)
+                            Text(when (unit) {
+                                LegacyCalibrationUnit.MMOL -> "mmol/L"
+                                LegacyCalibrationUnit.MGDL -> "mg/dL"
+                                LegacyCalibrationUnit.SKIP -> "跳过未标注单位的校准点"
+                            }, Modifier.padding(start = 8.dp))
+                        }
+                    }
+                }
+            },
             icon = Symbols.FolderOpenFilled,
             onConfirm = {
                 pendingExportPackageImportUri = null
                 scope.launch {
-                    val result = tk.glucodata.data.ExportPackageExporter.importFromJson(context, uri)
+                    val result = tk.glucodata.data.ExportPackageExporter.importFromJson(context, uri, legacyUnit)
                     withContext(Dispatchers.Main) {
                         if (result.isSuccess) {
                             val summary = result.getOrThrow()
@@ -1697,21 +1719,25 @@ private fun LanguagePickerDialog(onDismiss: () -> Unit) {
     }
 }
 
+private data class BackupPreview(val message: String, val ready: Boolean = false, val unlabelled: Int = 0)
+
 @Composable
-private fun backupPreview(uri: android.net.Uri): Pair<String,Boolean> {
+private fun backupPreview(uri: android.net.Uri): BackupPreview {
     val context=LocalContext.current
-    val preview by produceState("正在检查备份…" to false,uri) {
+    val preview by produceState(BackupPreview("正在检查备份…"), uri) {
         value = withContext(Dispatchers.IO) {
             tk.glucodata.data.ExportPackageExporter.validateBackup(context,uri).fold({ summary ->
+                val keepLocal = !summary.canResume && tk.glucodata.data.ExportPackageExporter.protectedDestination(context)
                 val policy=if (summary.canResume)
                     "这是上次中断的同一份备份。确认后将核对已导入历史，补齐未完成的设置和校准。若本机已有更改，将保留本机数据。"
-                else if (tk.glucodata.data.ExportPackageExporter.protectedDestination(context))
+                else if (keepLocal)
                     "保留本机设置、活动校准和同一采样已有的值。历史和日志只补缺。"
                 else "合并历史和日志，恢复所选设置。设备需重新连接确认佩戴，旧探头参数不会自动启用。"
-                ("血糖 ${summary.historyReadings} 条 · 日志 ${summary.journalEntries} 条 · 校准 ${summary.calibrations} 条\n"+
+                BackupPreview("血糖 ${summary.historyReadings} 条 · 日志 ${summary.journalEntries} 条 · 校准 ${summary.calibrations} 条\n"+
                     "食物 ${summary.journalFoods} 项 · 胰岛素预设 ${summary.insulinPresets} 项 · "+
-                    (if (summary.settingsIncluded) "含设置" else "不含设置")+"\n"+policy) to true
-            },{ "备份校验失败，请检查文件是否完整或版本是否兼容。" to false })
+                    (if (summary.settingsIncluded) "含设置" else "不含设置")+"\n"+policy,
+                    ready = true, unlabelled = if (keepLocal) 0 else summary.unlabelledCalibrations)
+            },{ BackupPreview("备份校验失败，请检查文件是否完整或版本是否兼容。") })
         }
     }
     return preview
@@ -1726,13 +1752,19 @@ private fun ConfirmActionDialog(
     onDismiss: () -> Unit,
     isDestructive: Boolean = false,
     confirmEnabled: Boolean = true,
-    confirmLabel: String? = null
+    confirmLabel: String? = null,
+    extraContent: (@Composable () -> Unit)? = null,
 ) {
     AlertDialog(
         onDismissRequest = onDismiss,
         icon = { Icon(icon, null, tint = if (isDestructive) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary) },
         title = { Text(title) },
-        text = { Text(message) },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(message)
+                extraContent?.invoke()
+            }
+        },
         confirmButton = {
             TextButton(
                 onClick = onConfirm,

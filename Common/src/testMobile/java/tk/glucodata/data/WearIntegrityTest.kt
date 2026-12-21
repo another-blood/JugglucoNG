@@ -343,7 +343,7 @@ class WearIntegrityTest {
                     sensorValue=101f,sensorValueRaw=98f,userValue=105f))
             assertEquals(!different && !local,ExportPackageExporter.validateBackup(ctx,file(root)).getOrThrow().canResume)
         }
-        val report=ExportPackageExporter.importFromJson(ctx,file(root)).getOrThrow()
+        val report=ExportPackageExporter.importFromJson(ctx,file(root), ExportPackageExporter.LegacyCalibrationUnit.MGDL).getOrThrow()
         val boundaries=WearCalibrationBoundary.starts(ctx,serial)
         val points=tk.glucodata.data.calibration.CalibrationDatabase.getInstance(ctx).calibrationDao().getAllSync()
         val expected=when { local -> listOf(105f); different -> emptyList(); else -> listOf(116f) }
@@ -351,5 +351,38 @@ class WearIntegrityTest {
         assertEquals(!local && !different,start in boundaries)
         assertEquals(1,db.historyDao().getCount())
         if (local || different) assertEquals(0,report.calibrations)
+    }
+
+    @Test fun oldBackupRequiresSourceUnitBeforeWritingAnyRows() = legacyCalibration(1)
+    @Test fun skippingUnlabelledPointsKeepsLabelledPoints() = legacyCalibration(null)
+
+    private fun legacyCalibration(unit: Int?) = runBlocking {
+        initContext()
+        val root = JSONObject("""{"schema":"tk.glucodata.export-package","schemaVersion":2,
+            "sections":["history","calibrations"],
+            "history":{"readings":[{"timestamp":1700000000000,"sensorSerial":"A","valueMgDl":105,"rawValueMgDl":106}],
+            "journalEntries":[],"journalFoods":[],"journalInsulinPresets":[]},
+            "calibrations":{"sensorEnablement":[],"calibrations":[
+            {"timestamp":1700000001000,"sensorId":"A","sensorValue":5.25,"userValue":6.25},
+            {"timestamp":1700000002000,"sensorId":"A","sensorValue":111,"userValue":113,"valueUnit":0}]}}""")
+        val uri = file(root)
+        assertEquals(1, ExportPackageExporter.validateBackup(ctx, uri).getOrThrow().unlabelledCalibrations)
+        assertTrue(ExportPackageExporter.importFromJson(ctx, uri).isFailure)
+        val db = HistoryDatabase.getInstance(ctx)
+        assertEquals(0, db.historyDao().getCount())
+        assertFalse(HistoryRestoreTask.pending(ctx))
+        val choice = if (unit == null) ExportPackageExporter.LegacyCalibrationUnit.SKIP
+            else ExportPackageExporter.LegacyCalibrationUnit.MMOL
+        ExportPackageExporter.importFromJson(ctx, uri, choice).getOrThrow()
+        val stored = tk.glucodata.data.calibration.CalibrationDatabase.getInstance(ctx).calibrationDao()
+            .getAllSync().sortedBy { it.timestamp }
+        assertEquals(if (unit == null) 1 else 2, stored.size)
+        assertEquals(0, stored.last().valueUnit)
+        assertEquals(113f, stored.last().userValue, 0f)
+        if (unit != null) {
+            assertEquals(1, stored.first().valueUnit)
+            assertEquals(6.25f, stored.first().userValue, 0f)
+        }
+        assertEquals(105f, db.historyDao().getReadingsSince(0).single().value, 0f)
     }
 }

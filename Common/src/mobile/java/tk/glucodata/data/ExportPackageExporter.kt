@@ -88,8 +88,12 @@ object ExportPackageExporter {
         val journalFoods: Int,
         val insulinPresets: Int,
         val calibrations: Int,
-        val canResume: Boolean = false
+        val canResume: Boolean = false,
+        val unlabelledCalibrations: Int = 0,
     )
+
+    /** Applies only to incoming calibration points. Glucose history is always mg/dL. */
+    enum class LegacyCalibrationUnit(val storage: Int?) { MMOL(1), MGDL(0), SKIP(null) }
 
     enum class ImportFileType {
         SETTINGS,
@@ -281,7 +285,8 @@ object ExportPackageExporter {
             journalEntries = journalEntries.size,
             journalFoods = foods.size,
             insulinPresets = insulinPresets.size,
-            calibrations = calibrations.size
+            calibrations = calibrations.size,
+            unlabelledCalibrations = calibrations.count { it.valueUnit == -1 },
         )
     }
 
@@ -294,7 +299,9 @@ object ExportPackageExporter {
         }
     }
 
-    suspend fun importFromJson(context: Context, uri: Uri): Result<ImportSummary> {
+    suspend fun importFromJson(
+        context: Context, uri: Uri, legacyUnit: LegacyCalibrationUnit? = null,
+    ): Result<ImportSummary> {
         val appContext = context.applicationContext
         return withContext(Dispatchers.IO) {
             runCatching {
@@ -308,15 +315,24 @@ object ExportPackageExporter {
                 validateExportPackagePayload(payload)
                 wearMaintenance.withLock {
                     resumeHistoryLocked(appContext)
-                    importPackageLocked(appContext,payload,schemaVersion)
+                    importPackageLocked(appContext,payload,schemaVersion,legacyUnit)
                 }
             }
         }
     }
 
-    private suspend fun importPackageLocked(context: Context,payload: JSONObject,version: Int): ImportSummary {
+    private suspend fun importPackageLocked(
+        context: Context, payload: JSONObject, version: Int, legacyUnit: LegacyCalibrationUnit?,
+    ): ImportSummary {
         val retry=HistoryRestoreTask.canFinish(context,payload)
         val protect=protectedDestination(context)
+        val unlabelled = payload.optJSONObject("calibrations")?.optJSONArray("calibrations")
+            .toCalibrationEntities().count { it.valueUnit == -1 }
+        // A restore does not know the sender's display unit. Decide before staging any
+        // history, without editing the payload used for interrupted-restore matching.
+        require(unlabelled == 0 || legacyUnit != null || (protect && !retry)) {
+            "请先确认旧备份中未标注的校准单位，或跳过这些校准点。"
+        }
         val history=payload.optJSONObject("history")
         val summary=history?.let {
             // Keep the original receipt until ALL user-requested sections finish.
@@ -350,11 +366,12 @@ object ExportPackageExporter {
         }
         val calibrationCount=payload.optJSONObject("calibrations")?.let {
             importCalibrationSection(context,it,guarded || WearRestore.protectRuntime(context),
-                if (history!=null) summary.journal.entryIds else null)
+                if (history!=null) summary.journal.entryIds else null, legacyUnit)
         } ?: 0
         if (history!=null && (!protect || retry)) HistoryRestoreTask.clearReceipt(context)
         val status=when {
             guarded -> "保留本机设置和活动校准"
+            unlabelled > 0 && legacyUnit == LegacyCalibrationUnit.SKIP -> "已跳过 $unlabelled 条未标注单位的校准点"
             canContinue -> "已续完同一备份，校准新增 $calibrationCount"
             else -> null
         }
@@ -934,19 +951,24 @@ object ExportPackageExporter {
     }
 
     private suspend fun importCalibrationSection(
-        context: Context, calibrations: JSONObject, preserveActive: Boolean, journalIds: Map<Long,Long>?
+        context: Context, calibrations: JSONObject, preserveActive: Boolean, journalIds: Map<Long,Long>?,
+        legacyUnit: LegacyCalibrationUnit?,
     ): Int {
         CalibrationManager.init(context)
         val dao = CalibrationDatabase.getInstance(context).calibrationDao()
         val known = dao.getAllSync().mapTo(hashSetOf()) { Triple(it.sensorId,it.timestamp,it.isRawMode) }
-        val rows = calibrations.optJSONArray("calibrations").toCalibrationEntities().mapNotNull { point ->
-            if (preserveActive || !known.add(Triple(point.sensorId,point.timestamp,point.isRawMode))) return@mapNotNull null
+        if (preserveActive) return 0
+        val incoming = calibrations.optJSONArray("calibrations").toCalibrationEntities()
+        val rows = incoming.mapNotNull { stored ->
+            val point = if (stored.valueUnit != -1) stored
+                else stored.copy(valueUnit = legacyUnit?.storage ?: return@mapNotNull null)
+            if (!known.add(Triple(point.sensorId,point.timestamp,point.isRawMode))) return@mapNotNull null
             val entry=point.journalEntryId ?: return@mapNotNull point
             // Never silently attach a fingerstick to a different local entry.
             point.copy(journalEntryId=journalIds?.get(entry) ?: return@mapNotNull null)
         }
         if (rows.isNotEmpty()) dao.insertAll(rows)
-        if (preserveActive) return 0
+        if (incoming.isNotEmpty() && rows.isEmpty()) return 0
 
         val sensorEnablement = calibrations.optJSONArray("sensorEnablement")
         if (sensorEnablement != null) {
