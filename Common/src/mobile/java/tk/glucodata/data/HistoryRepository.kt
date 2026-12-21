@@ -1,5 +1,6 @@
 package tk.glucodata.data
 
+import tk.glucodata.ui.util.toSharedGlucosePoint
 import android.content.Context
 import android.util.Log
 import tk.glucodata.chart.MainSensorOwnership
@@ -22,6 +23,12 @@ import tk.glucodata.HistorySourceProvenance
 import tk.glucodata.Natives
 import tk.glucodata.SensorIdentity
 import tk.glucodata.UiRefreshBus
+import tk.glucodata.XdripBackfill
+import tk.glucodata.share.DexcomShareBackfillTrend
+import tk.glucodata.share.DexcomShareSettings
+import tk.glucodata.share.DexcomShareUploader
+import tk.glucodata.share.lumiflex.LumiflexCloudSettings
+import tk.glucodata.share.lumiflex.LumiflexCloudUploader
 import tk.glucodata.data.calibration.CalibrationManager
 import tk.glucodata.ui.GlucosePoint
 import tk.glucodata.ui.util.GlucoseFormatter
@@ -40,7 +47,7 @@ import kotlin.concurrent.withLock
  */
 class HistoryRepository internal constructor(private val database: HistoryDatabase, private val owner: Context? = null) {
     @JvmOverloads constructor(context: Context = Applic.app) : this(HistoryDatabase.getInstance(context),context.applicationContext)
-    
+
     private val dao = database.historyDao()
     private val uncertaintyDao = database.readingUncertaintyDao()
     private val displayDao = database.readingDisplayDao()
@@ -71,6 +78,12 @@ class HistoryRepository internal constructor(private val database: HistoryDataba
             timestampIndexTracker ?: synchronized(this) {
                 timestampIndexTracker ?: HistoryTimestampIndexTracker(dao).also { timestampIndexTracker = it }
             }
+
+        /** Drops the shared index, so the next [timestampIndex] call binds to a test's database. */
+        @androidx.annotation.VisibleForTesting
+        internal fun resetTimestampIndexForTests() {
+            synchronized(this) { timestampIndexTracker = null }
+        }
 
         /**
          * Every serial a sensor's rows may be stored under: the id the caller
@@ -327,7 +340,7 @@ class HistoryRepository internal constructor(private val database: HistoryDataba
                     emptyList()
                 }
                 uiPoints.inDisplayUnit(isMmol).map { p ->
-                    tk.glucodata.GlucosePoint(p.timestamp, p.value, p.rawValue)
+                    p.toSharedGlucosePoint()
                 }
             }
         }
@@ -354,16 +367,7 @@ class HistoryRepository internal constructor(private val database: HistoryDataba
                     .getHistoryForDisplaySensor(serial, startTime)
                     .inDisplayUnit(isMmol)
                     .map { p ->
-                        // Carry the record across. This bridge used to keep only
-                        // (timestamp, value, rawValue), so every consumer behind
-                        // it — the notification chart first among them — could
-                        // only draw today's derivation of a line the user had
-                        // already been shown.
-                        tk.glucodata.GlucosePoint(p.timestamp, p.value, p.rawValue).also { out ->
-                            out.sealedDisplayValue = p.sealedDisplayValue ?: Float.NaN
-                            out.sealedDisplayViewMode = p.sealedDisplayViewMode ?: -1
-                            out.sensorSerial = p.sensorSerial
-                        }
+                        p.toSharedGlucosePoint()
                     }
             }
         }
@@ -398,7 +402,7 @@ class HistoryRepository internal constructor(private val database: HistoryDataba
                     emptyList()
                 }
                 uiPoints.map { p ->
-                    tk.glucodata.GlucosePoint(p.timestamp, p.value, p.rawValue)
+                    p.toSharedGlucosePoint()
                 }
             }
         }
@@ -507,7 +511,7 @@ class HistoryRepository internal constructor(private val database: HistoryDataba
             val write: suspend () -> Boolean = {
                 val repository = HistoryRepository()
                 rows.groupBy { it.sensorSerial }.all { (storageId, values) ->
-                    val stored = repository.storeReadingsReplacingSensorBuckets(storageId, values, SENSOR_MINUTE_BUCKET_MS, authorized)
+                    val stored = repository.storeReadingsReplacingSensorBuckets(storageId, values, SENSOR_MINUTE_BUCKET_MS, authorizedCgmRevisions = authorized)
                     if (stored && authorized.isNotEmpty()) repository.voidRecordsRewrittenByDriver(sensorSerial, storageId,
                         values.filter { it.cgmSampleId in authorized })
                     stored
@@ -637,8 +641,14 @@ class HistoryRepository internal constructor(private val database: HistoryDataba
                         sensorSerial = roomSerial,
                         readings = readings,
                         bucketDurationMs = SENSOR_MINUTE_BUCKET_MS,
+                        invalidateAutoDisplayRecords = runCatching {
+                            tk.glucodata.drivers.ManagedSensorRuntime.integratesUserCalibration(sensorSerial, false) ||
+                                tk.glucodata.drivers.ManagedSensorRuntime.rewritesAutoHistory(sensorSerial)
+                        }.getOrDefault(false),
+                        invalidateRawDisplayRecords = runCatching {
+                            tk.glucodata.drivers.ManagedSensorRuntime.integratesUserCalibration(sensorSerial, true)
+                        }.getOrDefault(false),
                     )
-                    if (stored) repository.voidRecordsRewrittenByDriver(sensorSerial, roomSerial, readings)
                     stored
                 }.also { stored ->
                     if (stored) {
@@ -739,6 +749,59 @@ class HistoryRepository internal constructor(private val database: HistoryDataba
 
 
     /**
+     * Hands a stored batch to every exchange output that needs history: the xDrip broadcast, so
+     * readings missed live still reach AAPS, and Dexcom Share, so a disconnect does not leave a
+     * hole in the shared stream.
+     */
+    private fun forwardBackfillToExchanges(readings: List<HistoryReading>) {
+        readings.groupBy(HistoryReading::sensorSerial).forEach { (serial, rows) ->
+            val backfillRows = rows.map {
+                XdripBackfill.Row(it.timestamp, it.value, it.rawValue, it.rate, it.firstStoredAt)
+            }
+            XdripBackfill.onHistoryStored(serial, backfillRows)
+            // Resolving a row to the value a live send would carry costs a native snapshot,
+            // smoothing and calibration per row, so it is skipped for the many users who never
+            // switch Share on. The uploader checks the same flag again before it sends anything.
+            val app = Applic.app
+            if (app != null && DexcomShareSettings.isEnabled(app)) {
+                DexcomShareUploader.onHistoryStored(
+                    serial,
+                    dexcomRows(backfillRows, XdripBackfill.displayedRows(serial, backfillRows)),
+                )
+            }
+            if (app != null && LumiflexCloudSettings.isEnabled(app)) {
+                LumiflexCloudUploader.onHistoryStored(
+                    serial,
+                    lumiflexRows(serial, backfillRows, XdripBackfill.displayedRows(serial, backfillRows)),
+                )
+            }
+        }
+    }
+
+    /** The rows Dexcom Share should hear about, each with its trend ([DexcomShareBackfillTrend]). */
+    private fun dexcomRows(
+        rows: List<XdripBackfill.Row>,
+        displayed: List<XdripBackfill.DisplayedRow>,
+    ): List<DexcomShareUploader.Row> {
+        val rateByTime = rows.associate { it.timeMs to it.rate }
+        return DexcomShareBackfillTrend.rows(
+            displayed.map { DexcomShareBackfillTrend.Source(it.timeMs, it.mgdl, rateByTime[it.timeMs]) },
+        )
+    }
+
+    /** The rows the Lumiflex cloud should hear about. */
+    private fun lumiflexRows(
+        serial: String,
+        rows: List<XdripBackfill.Row>,
+        displayed: List<XdripBackfill.DisplayedRow>,
+    ): List<LumiflexCloudUploader.Row> {
+        val rateByTime = rows.associate { it.timeMs to it.rate }
+        return displayed.map { r ->
+            LumiflexCloudUploader.Row(serial, r.timeMs, r.mgdl, (rateByTime[r.timeMs] ?: 0.0).toInt())
+        }
+    }
+
+    /**
      * Store multiple readings at once (used for backfill).
      * Readings must already have sensorSerial set.
      */
@@ -755,7 +818,8 @@ class HistoryRepository internal constructor(private val database: HistoryDataba
                 filteredReadings.maxByOrNull { it.timestamp }?.let { newest ->
                     reportIfFutureTimestamp(newest.sensorSerial, newest.timestamp, writer = "storeReadings")
                 }
-                database.withTransaction {
+                // With their stored provenance: the backfill tells live rows from late ones by it.
+                val storedReadings = database.withTransaction {
                     val existingByKey = HashMap<Pair<String, Long>, HistoryReading>()
                     filteredReadings.groupBy(HistoryReading::sensorSerial).forEach { (serial, rows) ->
                         rows.map(HistoryReading::timestamp).distinct().chunked(DELETED_TIMESTAMP_QUERY_CHUNK)
@@ -776,8 +840,10 @@ class HistoryRepository internal constructor(private val database: HistoryDataba
                         ))
                     }
                     dao.insertAll(readingsWithStableProvenance)
+                    readingsWithStableProvenance
                 }
                 BatteryTrace.bump("room.history.insert_batch", logEvery = 20L, detail = "size=${filteredReadings.size}")
+                forwardBackfillToExchanges(storedReadings)
                 // Only log small batches (likely genuine new data, not re-syncs)
                 if (filteredReadings.size <= 10) {
                     Log.d(TAG, "Stored ${filteredReadings.size} readings")
@@ -823,22 +889,51 @@ class HistoryRepository internal constructor(private val database: HistoryDataba
         sensorSerial: String,
         readings: List<HistoryReading>,
         bucketDurationMs: Long,
+        invalidateAutoDisplayRecords: Boolean = false,
+        invalidateRawDisplayRecords: Boolean = false,
         authorizedCgmRevisions: Set<String> = emptySet(),
-    ): Boolean {
-        if (sensorSerial.isBlank() || readings.isEmpty()) return false
+    ): Boolean = replaceSensorBuckets(
+        sensorSerial, readings, bucketDurationMs,
+        invalidateAutoDisplayRecords = invalidateAutoDisplayRecords,
+        invalidateRawDisplayRecords = invalidateRawDisplayRecords,
+        authorizedCgmRevisions = authorizedCgmRevisions,
+    ) == BucketReplaceOutcome.STORED
+
+    enum class BucketReplaceOutcome { STORED, NOTHING_TO_STORE, FAILED }
+
+    /**
+     * [storeReadingsReplacingSensorBuckets], telling a failed write apart from an empty or tombstoned batch.
+     *
+     * For a Libre 1/2 ([historyTimestamps] non-empty) the same transaction voids
+     * records drawn from history rows the batch takes off the Stream lane, so a
+     * crash in between cannot destroy the rows they are judged against. Those
+     * rows are the ones replaced, or [deletedRowsByMinute] when a full resync
+     * already deleted them.
+     */
+    suspend fun replaceSensorBuckets(
+        sensorSerial: String,
+        readings: List<HistoryReading>,
+        bucketDurationMs: Long,
+        historyTimestamps: Set<Long> = emptySet(),
+        deletedRowsByMinute: Map<Long, HistoryReading>? = null,
+        invalidateAutoDisplayRecords: Boolean = false,
+        invalidateRawDisplayRecords: Boolean = false,
+        authorizedCgmRevisions: Set<String> = emptySet(),
+    ): BucketReplaceOutcome {
+        if (sensorSerial.isBlank() || readings.isEmpty()) return BucketReplaceOutcome.NOTHING_TO_STORE
 
         return withContext(Dispatchers.IO) {
             try {
                 val filteredReadings = filterDeletedReadings(readings)
                 if (filteredReadings.isEmpty()) {
                     Log.d(TAG, "Skipped bucket replace for $sensorSerial — all readings were tombstoned")
-                    return@withContext false
+                    return@withContext BucketReplaceOutcome.NOTHING_TO_STORE
                 }
                 val collapsedReadings = HistoryBucketReplacement.collapseReadings(
                     readings = filteredReadings,
                     bucketDurationMs = bucketDurationMs,
                 )
-                if (collapsedReadings.isEmpty()) return@withContext false
+                if (collapsedReadings.isEmpty()) return@withContext BucketReplaceOutcome.NOTHING_TO_STORE
                 collapsedReadings.maxByOrNull { it.timestamp }?.let { newest ->
                     reportIfFutureTimestamp(
                         newest.sensorSerial,
@@ -849,8 +944,8 @@ class HistoryRepository internal constructor(private val database: HistoryDataba
                 val plan = HistoryBucketReplacement.planForCollapsedReadings(
                     collapsedReadings = collapsedReadings,
                     bucketDurationMs = bucketDurationMs,
-                ) ?: return@withContext false
-                database.withTransaction {
+                ) ?: return@withContext BucketReplaceOutcome.NOTHING_TO_STORE
+                val storedReadings = database.withTransaction {
                     val existingProvenance = HashMap<Long, HistoryReading>()
                     for (range in plan.bucketRanges) {
                         val startTimeInclusive = range.firstBucketId * bucketDurationMs
@@ -869,7 +964,7 @@ class HistoryRepository internal constructor(private val database: HistoryDataba
                         !protected || previous.none { it.timestamp != incoming.timestamp }
                     }
                     val safePlan = HistoryBucketReplacement.planForCollapsedReadings(safeReadings, bucketDurationMs)
-                        ?: return@withTransaction
+                        ?: return@withTransaction emptyList<HistoryReading>()
                     val readingsWithStableSources = safeReadings.map { incoming ->
                         val existing = existingProvenance[incoming.timestamp]
                         CgmHistoryProvenance.resolve(existing, incoming.copy(
@@ -883,33 +978,131 @@ class HistoryRepository internal constructor(private val database: HistoryDataba
                             ),
                         ), rewriteAuthorized = incoming.cgmSampleId in authorizedCgmRevisions)
                     }
+                    // The record may be smoothed or calibrated, so comparing it
+                    // with a sensor value cannot establish that history changed.
+                    // Compare the actual source rows, under the same transaction
+                    // as the replacement and invalidation. Even a real source
+                    // change cannot remove a locked presentation while "Keep
+                    // displayed values" is on: the new source belongs in the
+                    // preview. Only still-settling records may be released then.
+                    if (invalidateAutoDisplayRecords || invalidateRawDisplayRecords) {
+                        val records = displayDao.getBetween(
+                            ReadingDisplay.minuteOf(collapsedReadings.first().timestamp),
+                            ReadingDisplay.minuteOf(collapsedReadings.last().timestamp),
+                        )
+                        val minutes = RecordedDisplayVoiding.changedMinutes(
+                            records, sensorSerial, existingProvenance.values.toList(), readingsWithStableSources,
+                            invalidateAutoDisplayRecords, invalidateRawDisplayRecords,
+                        )
+                        val sealHorizon = if (runCatching {
+                                CalibrationManager.shouldFreezeDisplayedValues()
+                            }.getOrDefault(true)) {
+                            System.currentTimeMillis() - ReadingDisplay.sealGraceMs()
+                        } else null
+                        if (minutes.isNotEmpty()) {
+                            var released = 0
+                            minutes.chunked(500).forEach { released += displayDao.deleteAtMinutes(it, sealHorizon) }
+                            tk.glucodata.Log.i(
+                                TAG,
+                                "source changed under ${minutes.size} recorded minutes for $sensorSerial: " +
+                                    "released $released, kept ${minutes.size - released} locked"
+                            )
+                        }
+                    }
                     deleteSensorRowsInBucketRanges(
                         sensorSerial = sensorSerial,
                         bucketDurationMs = bucketDurationMs,
                         bucketRanges = safePlan.bucketRanges
                     )
                     dao.insertAll(readingsWithStableSources)
+                    if (historyTimestamps.isNotEmpty()) {
+                        val previousByMinute = deletedRowsByMinute
+                            ?: existingProvenance.values.associateBy { ReadingDisplay.minuteOf(it.timestamp) }
+                        voidRecordsOfDisplacedSensorHistory(
+                            sensorSerial, readingsWithStableSources, previousByMinute, historyTimestamps,
+                        )
+                    }
+                    readingsWithStableSources
                 }
                 BatteryTrace.bump(
                     "room.history.replace_bucket_batch",
                     logEvery = 20L,
                     detail = "serial=$sensorSerial size=${collapsedReadings.size} bucket=${bucketDurationMs}"
                 )
-                true
+                if (storedReadings.isEmpty()) return@withContext BucketReplaceOutcome.NOTHING_TO_STORE
+                forwardBackfillToExchanges(storedReadings)
+                BucketReplaceOutcome.STORED
             } catch (e: Exception) {
                 Log.e(TAG, "Error replacing bucket history batch for $sensorSerial", e)
-                false
+                BucketReplaceOutcome.FAILED
             }
         }
     }
 
+    /** Every stored row of [roomSerial] from [fromMs] on, per minute. */
+    suspend fun storedReadingsByMinuteForSensor(roomSerial: String, fromMs: Long = 0L): Map<Long, HistoryReading> =
+        withContext(Dispatchers.IO) {
+            HashMap<Long, HistoryReading>().also { rows ->
+                dao.getSensorReadingsInTimeRange(roomSerial, fromMs, Long.MAX_VALUE).forEach { row ->
+                    rows[ReadingDisplay.minuteOf(row.timestamp)] = row
+                }
+            }
+        }
+
     /**
-     * Drops recorded main values that a driver's rewrite of its own history has
-     * made void — see [RecordedDisplayVoiding] for what that means and why it is
-     * a deletion. Only a lane whose calibration the driver integrates qualifies;
-     * on every other sensor the rewrite is a re-sync of the same numbers and the
-     * record stands.
+     * Drops Auto records drawn from a Libre history row that a re-sync has taken
+     * off the Auto line; see [RecordedDisplayVoiding.displacedHistoryMinutes].
+     * Runs inside [replaceSensorBuckets]' transaction: a failure rolls the
+     * replace back with it.
      */
+    private suspend fun voidRecordsOfDisplacedSensorHistory(
+        roomSerial: String,
+        rewritten: List<HistoryReading>,
+        previousByMinute: Map<Long, HistoryReading>,
+        historyTimestamps: Set<Long>,
+    ) {
+        if (rewritten.isEmpty() || previousByMinute.isEmpty()) return
+        val start = ReadingDisplay.minuteOf(rewritten.minOf { it.timestamp })
+        val end = ReadingDisplay.minuteOf(rewritten.maxOf { it.timestamp })
+        val minutes = RecordedDisplayVoiding.displacedHistoryMinutes(
+            displayDao.getBetween(start, end), roomSerial, rewritten, previousByMinute, historyTimestamps,
+        )
+        if (minutes.isEmpty()) return
+        var deleted = 0
+        // This is the Libre lane migration's removal of an invalid source,
+        // rather than a recalibration/replay of a retained sensor lane.
+        minutes.chunked(500).forEach { chunk -> deleted += displayDao.deleteAtMinutes(chunk, sealHorizon = null) }
+        tk.glucodata.Log.i(TAG, "voided $deleted recorded minutes for $roomSerial: history left the Stream lane")
+    }
+
+    /**
+     * Deletes Libre history rows the export left behind, and the values
+     * recorded from them; see [LibreHistorySyncWindow.rowsLeftBehind]. Null
+     * when the database failed, so the caller can retry.
+     */
+    suspend fun removeSensorHistoryLeftBehind(roomSerial: String, rows: List<HistoryReading>): Int? {
+        if (rows.isEmpty()) return 0
+        return withContext(Dispatchers.IO) {
+            try {
+                val minutes = rows.mapTo(HashSet()) { ReadingDisplay.minuteOf(it.timestamp) }
+                val recorded = displayDao.getBetween(minutes.minOf { it }, minutes.maxOf { it })
+                    .filter { it.timestamp in minutes && tk.glucodata.SensorIdentity.matches(it.sensorSerial, roomSerial) }
+                    .map { it.timestamp }
+                database.withTransaction {
+                    rows.forEach { dao.deleteReadingsAtTimestamp(listOf(roomSerial), it.timestamp) }
+                    recorded.chunked(500).forEach { displayDao.deleteAtMinutes(it, sealHorizon = null) }
+                }
+                tk.glucodata.Log.i(TAG, "removed ${rows.size} history rows left off the Stream lane for $roomSerial")
+                rows.size
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed removing history rows left behind for $roomSerial", e)
+                null
+            }
+        }
+    }
+
     suspend fun voidRecordsRewrittenByDriver(
         driverSerial: String,
         roomSerial: String,
@@ -940,7 +1133,7 @@ class HistoryRepository internal constructor(private val database: HistoryDataba
                 database.withTransaction {
                     // Under SQLite's older 999-variable ceiling, which some devices still have.
                     minutes.chunked(500).forEach { chunk ->
-                        deleted += displayDao.deleteAtMinutes(chunk)
+                        deleted += displayDao.deleteAtMinutes(chunk, sealHorizon = null)
                     }
                 }
                 tk.glucodata.Log.i(
@@ -1094,21 +1287,12 @@ class HistoryRepository internal constructor(private val database: HistoryDataba
                 mapped
             } else {
                 val nowMs = System.currentTimeMillis()
+                val graceMs = ReadingDisplay.sealGraceMs()
                 val indexed = display.indexedDisplay()
                 mapped.map { point ->
                     val sealed = indexed[displayKey(point.timestamp)]
-                        ?.takeIf { it.isUsable && it.isSealedAt(nowMs) }
+                        ?.takeIf { it.isUsable && it.isSealedAt(nowMs, graceMs) }
                         ?.takeIf { SensorIdentity.matches(point.sensorSerial, it.sensorSerial) }
-                        ?.takeIf { record ->
-                            val serial = point.sensorSerial ?: return@takeIf true
-                            recordStillDescribes(
-                                HistoryReading(
-                                    timestamp = point.timestamp, sensorSerial = serial,
-                                    value = point.value, rawValue = point.rawValue, rate = null,
-                                ),
-                                record,
-                            )
-                        }
                         ?: return@map point
                     point.copy(sealedDisplayValue = sealed.displayMgdl, sealedDisplayViewMode = sealed.viewMode)
                 }
@@ -1217,8 +1401,9 @@ class HistoryRepository internal constructor(private val database: HistoryDataba
             val freezeEnabled = indexed.isNotEmpty() &&
                 runCatching { CalibrationManager.shouldFreezeDisplayedValues() }.getOrDefault(false)
             val nowMs = System.currentTimeMillis()
+            val graceMs = ReadingDisplay.sealGraceMs()
             mergeQueryReadings(readings, preferredSerial).map { reading ->
-                mapReadingForStats(reading, indexed, freezeEnabled, nowMs)
+                mapReadingForStats(reading, indexed, freezeEnabled, nowMs, graceMs)
             }
         }.flowOn(Dispatchers.IO)
     }
@@ -1249,16 +1434,17 @@ class HistoryRepository internal constructor(private val database: HistoryDataba
     /**
      * Get history for a specific sensor (suspend, Raw mg/dL).
      */
-    suspend fun getHistoryForSensor(serial: String, startTime: Long): List<GlucosePoint> {
+    suspend fun getHistoryForSensor(serial: String, startTime: Long, endTime: Long = Long.MAX_VALUE): List<GlucosePoint> {
         val serials = resolveQuerySensorSerials(serial)
         if (serials.isEmpty()) return emptyList()
         return withContext(Dispatchers.IO) {
             try {
-                val readings = dao.getReadingsSinceForSensors(serials, startTime)
+                val readings = dao.getReadingsBetweenForSensors(serials, startTime, endTime)
                 mapReadings(
                     mergeQueryReadings(readings, serial),
-                    uncertaintyFor(serials, startTime),
-                    displayRecordsFor(startTime)
+                    runCatching { uncertaintyDao.getBetween((startTime / 60_000L) * 60_000L, endTime)
+                        .filter { it.sensorSerial in serials }.indexed() }.getOrDefault(emptyMap()),
+                    displayRecordsFor(startTime, endTime)
                 )
             } catch (e: Exception) {
                 Log.e(TAG, "Error getting history for sensor $serial", e)
@@ -1291,8 +1477,9 @@ class HistoryRepository internal constructor(private val database: HistoryDataba
                 val readings = dao.getReadingsSince(startTime)
                 val display = displayRecordsFor(startTime)
                 val nowMs = System.currentTimeMillis()
+                val graceMs = ReadingDisplay.sealGraceMs()
                 mergeQueryReadings(readings, preferredSerial).map { reading ->
-                    mapReadingForStats(reading, display, display.isNotEmpty(), nowMs)
+                    mapReadingForStats(reading, display, display.isNotEmpty(), nowMs, graceMs)
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "Error getting stats display history", e)
@@ -1343,6 +1530,31 @@ class HistoryRepository internal constructor(private val database: HistoryDataba
                 dao.getLatestReadingForSensors(serials)?.timestamp ?: 0L
             } catch (e: Exception) {
                 Log.e(TAG, "Error getting latest timestamp for sensor $serial", e)
+                0L
+            }
+        }
+    }
+
+    /**
+     * Where a sync from the sensor's own store resumes: the newest stored reading. When the
+     * sensor has none stored, the newest tombstoned one: after "Clear history" every row is
+     * tombstoned and nothing is stored, and without that each sync would start from zero and
+     * re-read the whole sensor history just to drop it again until a new reading arrived.
+     *
+     * Tombstones count only then. They also arrive from a Clone peer, possibly newer than
+     * anything stored here, and letting one of those move the tail would skip native readings
+     * this phone is still missing.
+     */
+    suspend fun getSyncTailForSensor(serial: String): Long {
+        val serials = resolveQuerySensorSerials(serial)
+        if (serials.isEmpty()) return 0L
+        return withContext(Dispatchers.IO) {
+            try {
+                dao.getLatestReadingForSensors(serials)?.timestamp
+                    ?: dao.getLatestDeletedTimestampForSensors(serials)
+                    ?: 0L
+            } catch (e: Exception) {
+                Log.e(TAG, "Error getting sync tail for sensor $serial", e)
                 0L
             }
         }
@@ -1711,8 +1923,9 @@ class HistoryRepository internal constructor(private val database: HistoryDataba
         val nowMs = System.currentTimeMillis()
         val freezeEnabled = display.isNotEmpty() &&
             runCatching { CalibrationManager.shouldFreezeDisplayedValues() }.getOrDefault(false)
+        val graceMs = if (freezeEnabled) ReadingDisplay.sealGraceMs() else 0L
         return readings.map { reading ->
-            val sealed = if (!freezeEnabled) null else sealedRecordForLine(reading, display, nowMs)
+            val sealed = if (!freezeEnabled) null else sealedRecordForLine(reading, display, nowMs, graceMs)
             GlucosePoint(
                 value = reading.value,
                 time = formatTime(reading.timestamp),
@@ -1736,11 +1949,11 @@ class HistoryRepository internal constructor(private val database: HistoryDataba
      * two-sensor store fall back to live derivation for every minute the other
      * sensor owned.
      */
-    private suspend fun displayRecordsFor(startTime: Long): Map<Long, ReadingDisplay> {
+    private suspend fun displayRecordsFor(startTime: Long, endTime: Long = Long.MAX_VALUE): Map<Long, ReadingDisplay> {
         if (!runCatching { CalibrationManager.shouldFreezeDisplayedValues() }.getOrDefault(false)) {
             return emptyMap()
         }
-        return runCatching { displayDao.getAllSince(startTime).indexedDisplay() }
+        return runCatching { displayDao.getBetween(startTime, endTime).indexedDisplay() }
             .getOrDefault(emptyMap())
     }
 
@@ -1803,8 +2016,18 @@ class HistoryRepository internal constructor(private val database: HistoryDataba
         reading: HistoryReading,
         display: Map<Long, ReadingDisplay> = emptyMap(),
         freezeEnabled: Boolean = false,
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        graceMs: Long = ReadingDisplay.sealGraceMs(),
     ): GlucosePoint {
+        // The lane tag travels with the value as provenance. It does not gate
+        // the record: a statistic describes the main value that was shown,
+        // whichever lane showed it — see HistoryChartModelBuilder.recordedMainValue.
+        val sealed = if (!freezeEnabled) {
+            null
+        } else {
+            display[displayKey(reading.timestamp)]
+                ?.takeIf { it.isUsable && it.isSealedAt(nowMs, graceMs) }
+        }
         return GlucosePoint(
             value = reading.value,
             time = "",
@@ -1813,19 +2036,8 @@ class HistoryRepository internal constructor(private val database: HistoryDataba
             rate = reading.rate,
             sensorSerial = reading.sensorSerial,
             source = reading.source,
-            sealedDisplayValue = if (!freezeEnabled) {
-                null
-            } else {
-                display[displayKey(reading.timestamp)]
-                    ?.takeIf { it.isUsable && it.isSealedAt(nowMs) }
-                    // The minute's record whoever showed it — but not a stale
-                    // one of this reading's own sensor; see recordStillDescribes.
-                    ?.takeIf { record ->
-                        !SensorIdentity.matches(reading.sensorSerial, record.sensorSerial) ||
-                            recordStillDescribes(reading, record)
-                    }
-                    ?.displayMgdl
-            },
+            sealedDisplayValue = sealed?.displayMgdl,
+            sealedDisplayViewMode = sealed?.viewMode,
         )
     }
 
@@ -1968,6 +2180,15 @@ class HistoryRepository internal constructor(private val database: HistoryDataba
                 val rawValue = valueRawRaw / 10f
 
                 if (value > 0 || rawValue > 0) {
+                    // Never split a minute across chunks: the second would replace
+                    // the first's row of it, and with it a Libre's History value.
+                    if (HistoryBucketReplacement.mayCloseChunk(
+                            readings, timeSec * 1000L, NATIVE_BACKFILL_INSERT_CHUNK, SENSOR_MINUTE_BUCKET_MS,
+                        )
+                    ) {
+                        storedCount += insertBackfillChunk(serial, readings)
+                        readings.clear()
+                    }
                     readings.add(HistoryReading(
                         timestamp = timeSec * 1000L,
                         sensorSerial = roomSerial,
@@ -1976,10 +2197,6 @@ class HistoryRepository internal constructor(private val database: HistoryDataba
                         rate = 0f, // Rate not available from history
                         source = readingSource,
                     ))
-                    if (readings.size >= NATIVE_BACKFILL_INSERT_CHUNK) {
-                        storedCount += insertBackfillChunk(serial, readings)
-                        readings.clear()
-                    }
                 }
             }
 
@@ -2053,7 +2270,7 @@ class HistoryRepository internal constructor(private val database: HistoryDataba
     suspend fun deleteForSensor(serial: String) {
         withContext(Dispatchers.IO) {
             try {
-                dao.deleteForSensor(serial)
+                if (!CgmHistoryProvenance.managed(serial, owner ?: Applic.app)) dao.deleteUnboundForResync(serial)
                 Log.d(TAG, "Deleted Room data for sensor $serial")
             } catch (e: Exception) {
                 Log.e(TAG, "Error deleting data for sensor $serial", e)
@@ -2082,44 +2299,137 @@ class HistoryRepository internal constructor(private val database: HistoryDataba
         return targets
     }
 
-    suspend fun deleteReading(timestamp: Long, sensorSerial: String): Int {
-        if (timestamp <= 0L || sensorSerial.isBlank()) return 0
+    /**
+     * Clears every glucose reading, with the uncertainty bands and recorded display values that
+     * hang off them, and tombstones each row first. A sensor that keeps its own history (every
+     * native one) is read back into Room on the next sync, and so is a driver that re-pulls on
+     * reconnect; the tombstones are what the per-reading delete already uses to refuse that.
+     * Nothing outside the reading tables is touched: the journal, its libraries and the
+     * settings stay.
+     *
+     * Does not ask the UI to refresh; the caller does, once it has cleared whatever else it is
+     * clearing.
+     *
+     * @return how many readings were removed
+     */
+    suspend fun clearAllReadings(): Int = withContext(Dispatchers.IO) {
+        val removed = database.withTransaction {
+            val count = dao.getCount()
+            dao.tombstoneAllReadings(System.currentTimeMillis())
+            database.wearHistoryDao().blockAllStoredSamples()
+            database.wearHistoryDao().clearRevisions()
+            displayDao.deleteAll()
+            uncertaintyDao.deleteAll()
+            dao.deleteAllReadings()
+            count
+        }
+        Log.i(TAG, "Cleared $removed readings")
+        removed
+    }
+
+    /** What [deleteReading] removed, for [restoreDeletedReading] to put back exactly. */
+    class DeletedReading internal constructor(
+        val timestamp: Long,
+        internal val rows: List<HistoryReading>,
+        /** Tombstones this delete added; ones already there before it stay on undo. */
+        internal val addedTombstoneSerials: List<String>,
+        internal val deletedAt: Long,
+        internal val addedBlocks: List<String>,
+        internal val revisions: List<WearRevision>,
+    ) {
+        val removedCount: Int get() = rows.size
+    }
+
+    suspend fun deleteReading(timestamp: Long, sensorSerial: String): DeletedReading? {
+        if (timestamp <= 0L || sensorSerial.isBlank()) return null
         val serials = resolveQuerySensorSerials(sensorSerial).ifEmpty { listOf(sensorSerial) }
-        if (serials.isEmpty()) return 0
+        if (serials.isEmpty()) return null
 
         return withContext(Dispatchers.IO) {
             try {
-                val deletedAt = System.currentTimeMillis()
-                var removedCount = 0
-                database.withTransaction {
-                    dao.insertDeletedReadings(
-                        serials.map { serial ->
-                            DeletedHistoryReading(
-                                timestamp = timestamp,
-                                sensorSerial = serial,
-                                deletedAt = deletedAt
-                            )
-                        }
-                    )
-                    val ids = serials.flatMap { dao.getSensorReadingsAtTimestamps(it,listOf(timestamp)) }
-                        .mapNotNull { it.cgmSampleId }.distinct()
-                    removedCount = dao.deleteReadingsAtTimestamp(serials, timestamp)
-                    val wear = database.wearHistoryDao()
-                    for (page in ids.chunked(500)) {
-                        val retained = wear.bySample(page).map { it.cgmSampleId }.toSet()
-                        val erased = page.filterNot { it in retained }
-                        wear.block(erased.map { WearBlock("s:$it") })
-                        if (erased.isNotEmpty()) wear.deleteRevisions(erased)
-                    }
-                }
+                val deleted = deleteReadingRows(serials, timestamp)
                 UiRefreshBus.requestDataRefresh()
-                Log.d(TAG, "Deleted reading at $timestamp for serials=$serials removed=$removedCount")
-                removedCount
+                Log.d(TAG, "Deleted reading at $timestamp for serials=$serials removed=${deleted.removedCount}")
+                deleted
             } catch (e: Exception) {
                 Log.e(TAG, "Error deleting reading at $timestamp for $sensorSerial", e)
-                0
+                null
             }
         }
+    }
+
+    /** Undoes one [deleteReading]: its rows come back and its tombstones go. */
+    suspend fun restoreDeletedReading(deleted: DeletedReading) {
+        withContext(Dispatchers.IO) {
+            try {
+                restoreReadingRows(deleted)
+                UiRefreshBus.requestDataRefresh()
+                Log.d(TAG, "Restored reading at ${deleted.timestamp} rows=${deleted.removedCount}")
+            } catch (e: Exception) {
+                Log.e(TAG, "Error restoring reading at ${deleted.timestamp}", e)
+            }
+        }
+    }
+
+    /** The store half of [deleteReading]: tombstone and remove, remembering what went. */
+    internal suspend fun deleteReadingRows(serials: List<String>, timestamp: Long): DeletedReading =
+        database.withTransaction {
+            val rows = dao.getReadingsAtTimestamp(serials, timestamp)
+            val alreadyTombstoned = dao.getDeletedSerialsAtTimestamp(serials, timestamp).toSet()
+            val deletedAt = System.currentTimeMillis()
+            dao.insertDeletedReadings(
+                serials.map { serial ->
+                    DeletedHistoryReading(
+                        timestamp = timestamp,
+                        sensorSerial = serial,
+                        deletedAt = deletedAt
+                    )
+                }
+            )
+            dao.deleteReadingsAtTimestamp(serials, timestamp)
+            val wear = database.wearHistoryDao()
+            val ids = rows.mapNotNull { it.cgmSampleId }.distinct()
+            val retained = ids.chunked(500).flatMap { wear.bySample(it) }.mapNotNull { it.cgmSampleId }.toSet()
+            val orphaned = ids.filterNot { it in retained }
+            val keys = orphaned.map { "s:$it" }
+            val added = keys - wear.blocked(keys)
+            val revisions = orphaned.chunked(500).flatMap { wear.revisionsFor(it) }
+            wear.block(added.map(::WearBlock))
+            orphaned.chunked(500).forEach { wear.deleteRevisions(it) }
+            DeletedReading(
+                deletedAt = deletedAt,
+                addedBlocks = added,
+                revisions = revisions,
+                timestamp = timestamp,
+                rows = rows,
+                addedTombstoneSerials = serials.filterNot { it in alreadyTombstoned },
+            )
+        }
+
+    /** The store half of [restoreDeletedReading]. */
+    internal suspend fun restoreReadingRows(deleted: DeletedReading) {
+        database.withTransaction {
+            val wear = database.wearHistoryDao()
+            val rows = deleted.rows
+            val blocked = wear.blocked(rows.flatMap { it.blockKeys() })
+            // Never undo a subsequent removal, overwrite a replacement, or lift someone else's block.
+            if (blocked != deleted.addedBlocks.toSet() ||
+                rows.isNotEmpty() && dao.getReadingsAtTimestamp(rows.map { it.sensorSerial }, deleted.timestamp).isNotEmpty()
+            ) return@withTransaction
+            if (deleted.addedTombstoneSerials.isNotEmpty()) {
+                if (dao.ownedTombstones(deleted.addedTombstoneSerials, deleted.timestamp, deleted.deletedAt)
+                    != deleted.addedTombstoneSerials.size) return@withTransaction
+                dao.deleteTombstonesAtTimestamp(deleted.addedTombstoneSerials, deleted.timestamp)
+            }
+            deleted.addedBlocks.chunked(500).forEach { wear.unblock(it) }
+            if (deleted.revisions.isNotEmpty()) wear.log(deleted.revisions)
+            // Abort on a primary key collision instead of replacing unrelated data.
+            if (rows.isNotEmpty()) check(dao.insertAllIgnoring(rows).none { it == -1L })
+        }
+        // The rows return under their old ids, below the index's max id, so its delta never
+        // sees them; paired with another delete, count and extents can even match its own. Only
+        // a rebuild is sure to have them.
+        timestampIndex.invalidate()
     }
 
     suspend fun deleteReadingsForSensorAfter(sensorSerial: String, timestampExclusive: Long): Int {
@@ -2175,13 +2485,22 @@ class HistoryRepository internal constructor(private val database: HistoryDataba
      * A minute older than the grace window freezes on first presentation:
      * nothing was on screen for it before, so the first time it is shown is the
      * only honest answer, and it must not move afterwards. A minute still inside
-     * the window is revised, because it is still settling. Which of the two
-     * happens is decided by the database rather than here — see
+     * the window is revised, because it is still settling — by a calibration
+     * change or a view-mode switch alike, so it seals as it was last shown.
+     * Which of the two happens is decided by the database rather than here — see
      * [ReadingDisplayDao.reviseIfUnsealed].
      *
-     * @return newly inserted minutes, or null if disabled or the transaction failed.
+     * @param calibrationRevision the revision the presented values were resolved
+     *   under. A write from an older one is refused, inside the transaction, so
+     *   it either lands before [releaseRecordsMadeUnderCalibration] runs or not
+     *   at all: a chart still drawing a calibration that has just gone must not
+     *   put its value back.
+     * @return newly inserted minutes, or null if disabled, stale or the transaction failed.
      */
-    suspend fun recordPresentedMinutes(entries: List<PresentedMinute>): Int? {
+    suspend fun recordPresentedMinutes(
+        entries: List<PresentedMinute>,
+        calibrationRevision: Long? = null,
+    ): Int? {
         if (entries.isEmpty()) return 0
         if (!runCatching { CalibrationManager.shouldFreezeDisplayedValues() }.getOrDefault(false)) {
             return null
@@ -2189,7 +2508,7 @@ class HistoryRepository internal constructor(private val database: HistoryDataba
         return withContext(Dispatchers.IO) {
             try {
                 val nowMs = System.currentTimeMillis()
-                val sealHorizon = nowMs - ReadingDisplay.DISPLAY_SEAL_GRACE_MS
+                val sealHorizon = nowMs - ReadingDisplay.sealGraceMs()
                 val fingerprints = HashMap<String, Long>()
                 val rows = entries.mapNotNull { entry ->
                     if (!entry.displayMgdl.isFinite() || entry.displayMgdl <= 0f) return@mapNotNull null
@@ -2214,6 +2533,9 @@ class HistoryRepository internal constructor(private val database: HistoryDataba
                 if (rows.isEmpty()) return@withContext 0
 
                 val inserted = database.withTransaction {
+                    if (calibrationRevision != null && calibrationRevision != CalibrationManager.revision.value) {
+                        return@withTransaction null
+                    }
                     var count = 0
                     rows.chunked(NATIVE_BACKFILL_INSERT_CHUNK).forEach { chunk ->
                         count += displayDao.sealAll(chunk).count { it >= 0L }
@@ -2225,7 +2547,7 @@ class HistoryRepository internal constructor(private val database: HistoryDataba
                         )
                     }
                     count
-                }
+                } ?: return@withContext null
                 // No data refresh here. Recording a presentation changes nothing
                 // that is displayed — the value written is the value already on
                 // screen — and requesting one after every newly presented minute
@@ -2254,6 +2576,55 @@ class HistoryRepository internal constructor(private val database: HistoryDataba
     }
 
     /**
+     * Takes back what a calibration wrote into the record after the fact, when
+     * that calibration is removed or changed.
+     *
+     * A minute older than the grace window seals on first presentation. If a
+     * calibration added for the past is in force at that moment, the minute
+     * seals with a number that only that calibration ever produced, and removing
+     * the calibration used to leave it there for good: a stretch of the main line
+     * sitting a calibration's offset away from the sensor, with the minutes that
+     * already had a record showing through it. A driver rewrite makes that worse
+     * in a two-sensor store, because it releases one sensor's minutes and leaves
+     * holes along exactly that sensor's ownership.
+     *
+     * Only those minutes are released: from before the moment the calibration
+     * was added, and recorded since. That is its arrival, not the point's own
+     * timestamp: the point can sit anywhere in the past and reaches the minutes
+     * after it. A minute recorded before it arrived never carried it.
+     * A minute lived through while it was in force was shown that way as it
+     * happened, and stays, and so does one recorded while it was switched off,
+     * which was never under it. The lock does not apply, since it protects what was
+     * seen, and this is a value that no longer has any standing. Released minutes
+     * follow the live line until they are next presented.
+     *
+     * @param addedAt when the calibration appeared on this device.
+     * @param pointSwitches when it was switched, as [CalibrationPointSwitches] has them.
+     * @return how many minutes were released.
+     */
+    suspend fun releaseRecordsMadeUnderCalibration(
+        sensorId: String,
+        addedAt: Long,
+        rawLane: Boolean,
+        autoLane: Boolean,
+        pointSwitches: List<Long> = emptyList(),
+    ): Int = withContext(Dispatchers.IO) {
+        val released = database.withTransaction {
+            val minutes = RecordedDisplayVoiding.minutesOfCalibratedLane(
+                displayDao.getWrittenAfterTheFact(addedAt), sensorId, rawLane, autoLane, pointSwitches,
+            )
+            var deleted = 0
+            minutes.chunked(500).forEach { deleted += displayDao.deleteAtMinutes(it, sealHorizon = null) }
+            deleted
+        }
+        tk.glucodata.Log.i(
+            TAG,
+            "calibration of $sensorId added at $addedAt is gone: released $released minutes recorded under it"
+        )
+        released
+    }
+
+    /**
      * The main-sensor ownership for every minute since [startTime].
      *
      * Only sealed records carry an opinion; everywhere else the predicate says
@@ -2271,7 +2642,7 @@ class HistoryRepository internal constructor(private val database: HistoryDataba
                 displayDao.mainLineOwners(startTime).associate { it.timestamp to it.sensorSerial }
             }.getOrDefault(emptyMap())
         }
-        return MainSensorOwnership(recorded, nowMs)
+        return MainSensorOwnership(recorded, nowMs, ReadingDisplay.sealGraceMs())
     }
 
     /**
@@ -2288,43 +2659,14 @@ class HistoryRepository internal constructor(private val database: HistoryDataba
     private fun sealedRecordForLine(
         reading: HistoryReading,
         display: Map<Long, ReadingDisplay>,
-        nowMs: Long
+        nowMs: Long,
+        graceMs: Long,
     ): ReadingDisplay? {
         val record = display[displayKey(reading.timestamp)] ?: return null
-        if (!record.isUsable || !record.isSealedAt(nowMs)) return null
+        if (!record.isUsable || !record.isSealedAt(nowMs, graceMs)) return null
         if (!SensorIdentity.matches(reading.sensorSerial, record.sensorSerial)) return null
-        if (!recordStillDescribes(reading, record)) return null
         return record
     }
-
-    /**
-     * Whether a record of this reading's own sensor still describes the number
-     * it was drawn from.
-     *
-     * A sensor whose driver integrates the user's calibration shows its stored
-     * number as it is; the record of such a minute can only equal that number
-     * or be stale — left behind when the driver replayed its algorithm and
-     * replaced the row. Drawing a stale one froze the line at a calibration
-     * the user had since changed, and where the record belonged to the other
-     * sensor the line showed the new number instead, so a two-sensor store
-     * drew the old and the new numbers side by side, minute by minute. The
-     * rewrite voids such records ([voidRecordsRewrittenByDriver]); this is the
-     * same rule at read time, so a store that already holds them draws the
-     * sensor's number without waiting for the next rewrite. The record's
-     * ownership of the minute is untouched: only its value is set aside.
-     */
-    private fun recordStillDescribes(reading: HistoryReading, record: ReadingDisplay): Boolean {
-        val serial = reading.sensorSerial
-        val autoIntegrated = integratesLane(serial, isRawMode = false)
-        val rawIntegrated = integratesLane(serial, isRawMode = true)
-        if (!autoIntegrated && !rawIntegrated) return true
-        return RecordedDisplayVoiding.recordStandsFor(record, reading, autoIntegrated, rawIntegrated)
-    }
-
-    private fun integratesLane(serial: String, isRawMode: Boolean): Boolean =
-        runCatching {
-            tk.glucodata.drivers.ManagedSensorRuntime.integratesUserCalibration(serial, isRawMode)
-        }.getOrDefault(false)
 
     /**
      * The recorded main value's key: the minute, and nothing else.

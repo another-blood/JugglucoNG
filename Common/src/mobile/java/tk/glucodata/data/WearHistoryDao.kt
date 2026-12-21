@@ -32,6 +32,22 @@ data class WearGroup(
 
 @Dao
 interface WearHistoryDao {
+    @Query("DELETE FROM wear_blocks WHERE target IN (:keys)")
+    suspend fun unblock(keys: List<String>)
+
+    @Query("INSERT OR IGNORE INTO wear_blocks(target) SELECT 's:' || cgmSampleId FROM history_readings WHERE cgmSampleId IS NOT NULL")
+    suspend fun blockAllStoredSamples()
+
+    @Query("DELETE FROM wear_revisions")
+    suspend fun clearRevisions()
+
+    @Query("""SELECT EXISTS(SELECT 1 FROM history_readings WHERE cgmDeviceId IS NOT NULL
+        OR cgmSampleId IS NOT NULL OR wearSessionId IS NOT NULL OR parameterVersionId IS NOT NULL
+        OR probeQrId IS NOT NULL OR sensorSerial LIKE 'ANY:%' OR sensorSerial LIKE 'SIBI:%')
+        OR EXISTS(SELECT 1 FROM wear_revisions) OR EXISTS(SELECT 1 FROM wear_blocks)
+        OR EXISTS(SELECT 1 FROM wear_cleanup)""")
+    suspend fun hasProtectedHistory(): Boolean
+
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun block(keys: List<WearBlock>)
 

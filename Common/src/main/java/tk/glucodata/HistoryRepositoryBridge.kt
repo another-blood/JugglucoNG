@@ -11,6 +11,8 @@ interface HistoryRepositoryBridge {
     fun storeCgmReadings(sensorSerial: String, readings: List<CgmComputedReading>, blocking: Boolean): Boolean = false
     fun prepareCgmReadings(sensorSerial: String, readings: List<CgmComputedReading>): List<CgmComputedReading>? = null
 
+    fun getDriverHistory(serial: String): List<GlucosePoint>? = null
+
     fun resetBackfillFlag()
 
     fun storeAidexReadingAsync(timestamp: Long, valueMmol: Float, source: Int)

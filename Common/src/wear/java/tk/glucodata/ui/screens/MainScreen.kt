@@ -146,10 +146,31 @@ fun MainScreen(
     val viewMode = storeSnapshot.viewMode
     val recent = remember(storeSnapshot) { WearGlucoseStore.recent(count = 6) }
     val newestReading = recent.firstOrNull()
+    val deltaContext = LocalContext.current
+    val deltaSettings = remember(deltaContext) { tk.glucodata.settings.DisplayDeltaSettings(deltaContext) }
+    val deltaState by deltaSettings.state.collectAsState(tk.glucodata.settings.DisplayDeltaSettings.State())
+    val showDelta = deltaState.wearEnabled
+    val deltaText by androidx.compose.runtime.key(storeSnapshot, deltaState, isMmol) {
+        androidx.compose.runtime.produceState("") {
+            value = ""
+            if (showDelta && newestReading != null && !storeSnapshot.sensorId.isNullOrBlank()) {
+                value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    val history = NotificationHistorySource.getDisplayHistory(
+                        newestReading.timestamp - 20 * 60_000L, isMmol, storeSnapshot.sensorId
+                    )
+                    tk.glucodata.DisplayDeltaSource.format(
+                        true, history, storeSnapshot.sensorId, newestReading.timestamp, viewMode, isMmol,
+                        deltaState.intervalMinutes,
+                        System.currentTimeMillis(), tk.glucodata.Notify.glucosetimeout
+                    )
+                }
+            }
+        }
+    }
     // One pass over the shared history gives every row its own arrow, instead of
     // each row walking the snapshot again on the main thread.
     val velocities = remember(storeSnapshot, recent, isMmol) {
-        rowVelocities(storeSnapshot.points, recent, storeSnapshot.isRawMode, isMmol)
+        rowVelocities(storeSnapshot.readings, recent, storeSnapshot.isRawMode, isMmol)
     }
     val rowPeers = remember(storeSnapshot, recent, isMmol) {
         readingPeers(recent, storeSnapshot.peers, isMmol)
@@ -203,6 +224,7 @@ fun MainScreen(
                             isMmol = isMmol,
                             viewMode = viewMode,
                             stale = status.isStale,
+                            deltaText = if (showDelta && status.isFresh) deltaText else "",
                             sensorId = snap?.sensorId,
                             velocity = velocities[newestReading.timestamp] ?: 0f,
                             peers = peerReadings,
@@ -489,6 +511,7 @@ internal fun HeroCard(
     sensorId: String?,
     velocity: Float,
     peers: List<PeerReading> = emptyList(),
+    deltaText: String = "",
     onClick: (() -> Unit)? = null,
     onPeerClick: ((String) -> Unit)? = null,
     modifier: Modifier = Modifier,
@@ -573,6 +596,9 @@ internal fun HeroCard(
             color = valueColor,
         )
     }
+    if (!stale && deltaText.isNotEmpty()) {
+        Text("Δ $deltaText", style = MaterialTheme.typography.labelMedium, color = valueColor)
+    }
     if (peers.isNotEmpty()) {
         HeroPeerStrip(
             peers = peers,
@@ -603,7 +629,7 @@ internal fun peerReadings(
     isMmol: Boolean,
     now: Long,
 ): List<PeerReading> = peers.mapNotNull { peer ->
-    val newest = peer.points.lastOrNull() ?: return@mapNotNull null
+    val newest = peer.readings.lastOrNull() ?: return@mapNotNull null
     if (now - newest.timestamp >= tk.glucodata.Notify.glucosetimeout) return@mapNotNull null
     val dvs = tk.glucodata.ui.DisplayValueResolver.resolve(
         autoValue = newest.value,
@@ -611,7 +637,7 @@ internal fun peerReadings(
         viewMode = peer.viewMode,
         isMmol = isMmol,
     )
-    val velocity = rowVelocities(peer.points, listOf(newest), peer.isRawMode, isMmol)[newest.timestamp] ?: 0f
+    val velocity = rowVelocities(peer.readings, listOf(newest), peer.isRawMode, isMmol)[newest.timestamp] ?: 0f
     PeerReading(peer.sensorId, dvs.primaryStr, dvs.secondaryStr, velocity, peer.colorArgb)
 }
 

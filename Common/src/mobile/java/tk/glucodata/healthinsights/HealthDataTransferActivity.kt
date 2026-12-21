@@ -36,7 +36,11 @@ import java.time.Instant
 class HealthDataTransferActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContent { JugglucoTheme { HealthDataTransferScreen(this) } }
+        setContent {
+            val restricted by tk.glucodata.RestrictedMode.state.collectAsState()
+            if (restricted.locked) LaunchedEffect(Unit) { finish() }
+            else JugglucoTheme { HealthDataTransferScreen(this) }
+        }
     }
 }
 

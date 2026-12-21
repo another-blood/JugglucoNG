@@ -16,6 +16,7 @@ class BridgeRegistrationTest {
         Specific.registerBridges()
 
         assertTrue("TrendAccess", TrendAccess.isRegistered())
+        assertTrue("NoiseAccess", NoiseAccess.isRegistered())
         assertTrue("ComposeHostAccess", tk.glucodata.ui.ComposeHostAccess.isRegistered())
         assertTrue("CalibrationAccess", CalibrationAccess.isRegistered())
         assertTrue("AlarmActivityAccess", tk.glucodata.ui.AlarmActivityAccess.isRegistered())
@@ -33,5 +34,7 @@ class BridgeRegistrationTest {
         assertFalse("HealthConnectAccess", HealthConnectAccess.isRegistered())
         assertFalse("HealthPermissionsAccess", HealthPermissionsAccess.isRegistered())
         assertFalse("NumberDataAccess", NumberDataAccess.isRegistered())
+        // The watch draws forecasts but never records them.
+        assertFalse("PredictionAnalysisAccess", PredictionAnalysisAccess.isRegistered())
     }
 }

@@ -50,6 +50,7 @@ lint/generated/
 
 # Crash logs
 hs_err_pid*
+replay_pid*
 
 .kotlin/
 
@@ -77,3 +78,5 @@ __pycache__/
 **/shealth-probe-*.zip
 **/juggluco-health-export-*.zip
 **/juggluco-cgm-export-*.zip
+# Private algorithm replays and local build artifacts
+/.local/

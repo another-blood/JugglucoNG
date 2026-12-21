@@ -26,7 +26,9 @@ internal object SibionicsProvenance {
             probeCode?.let { if (it.length == 14) "FACTORY_PROBE" else "GS1_SERIAL" },
             confirmedAt.takeIf { it > 0 },
             "${if (variant.usesV116AAlgorithm) "V116A" else "V115G"}:${selection.name}",
-            JSONObject().put("algorithm_revision", "sibionics-rebuild-v6").put("variant", variant.name)
+            JSONObject().put("algorithm_revision",
+                if (selection.model == SibionicsCustomAlgorithmModel.ADAPTIVE_V2) "sibionics-adaptive-v2-precision-v1"
+                else "sibionics-rebuild-v6").put("variant", variant.name)
                 .put("active_references", tk.glucodata.CalibrationAccess.activeReferencesSince(serial, startMs))
                 .put("effective_initial_sensitivity", sensitivity).put("manual_override", manual)
                 .put("factory_sensitivity", SibionicsProbeCalibration.sensitivity(probeCode) ?: JSONObject.NULL)

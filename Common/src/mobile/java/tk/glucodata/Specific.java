@@ -34,6 +34,7 @@ public class Specific {
 	// fallback slope. Registration stores singletons and needs nothing from initproc.
 	static void registerBridges() {
 		TrendAccess.register(tk.glucodata.logic.TrendEngineVelocityProvider.INSTANCE);
+		NoiseAccess.register(tk.glucodata.logic.TrendEngineNoiseProvider.INSTANCE);
 		CustomAlertAccess.register(tk.glucodata.logic.CustomAlertManagerController.INSTANCE);
 		JournalAccess.register(tk.glucodata.data.journal.WearJournalBridge.INSTANCE);
 		JournalTreatmentUploadAccess.register(tk.glucodata.data.journal.JournalTreatmentUploader.INSTANCE);
@@ -41,6 +42,7 @@ public class Specific {
 		tk.glucodata.ui.ComposeHostAccess.register(tk.glucodata.ui.MobileComposeHost.INSTANCE);
 		JournalSnapshotAccess.register(tk.glucodata.OutboundApiJournalSnapshot.INSTANCE);
 		NotificationPredictionAccess.register(tk.glucodata.NotificationPredictionOverlay.INSTANCE);
+		PredictionAnalysisAccess.register(tk.glucodata.data.prediction.analysis.PredictionRecorder.INSTANCE);
 		GlucoseUncertaintyAccess.register(tk.glucodata.data.GlucoseUncertaintyStore.INSTANCE);
 		CalibrationProfileAccess.register(tk.glucodata.data.calibration.MobileCalibrationProfileBridge.INSTANCE);
 		CalibrationAccess.register(tk.glucodata.data.calibration.MobileCalibrationProvider.INSTANCE);

@@ -183,7 +183,7 @@ class WearIntegrityTest {
         val a=row(store)
         val b=row(store,acquisition(),raw(start+361234L,122f,2))
         db.historyDao().insertAll(listOf(a,b))
-        assertEquals(1,HistoryRepository(db,ctx).deleteReading(a.timestamp,serial))
+        assertEquals(1,HistoryRepository(db,ctx).deleteReading(a.timestamp,serial)?.removedCount)
         assertEquals(listOf("s:"+a.cgmSampleId),db.wearHistoryDao().removedSamples())
         HistoryRepository(db,ctx).storeReadings(listOf(a.copy(sensorSerial="alias")))
         assertEquals(listOf(b.cgmSampleId),db.historyDao().getReadingsSince(0).map { it.cgmSampleId })

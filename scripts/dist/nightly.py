@@ -14,7 +14,7 @@ import tempfile
 import dist
 
 REPO = 'ctqvva/JugglucoNG'
-KEEP = 7
+KEEP = 3
 TAG_PATTERN = r'nightly-(\d{4}-\d{2}-\d{2})-([0-9a-f]{12})'
 MARKER_PATTERN = r'<!-- juggluco-nightly:([0-9a-f]{40}) -->'
 
@@ -124,8 +124,9 @@ def decision(sha, day, items):
     refs = api('git/matching-refs/tags/' + tag)
     if any(r['ref'] == 'refs/tags/' + tag for r in refs):
         raise ValueError('Nightly tag already reserved; resolve the failed tag before retrying today')
-    runs = api(f'actions/workflows/ci.yml/runs?head_sha={sha}&event=push&per_page=10')['workflow_runs']
-    runs = [r for r in runs if r['head_sha'] == sha and r['head_branch'] == 'main' and r['event'] == 'push']
+    runs = api(f'actions/workflows/ci.yml/runs?head_sha={sha}&branch=main&per_page=10')['workflow_runs']
+    runs = [r for r in runs if r['head_sha'] == sha and r['head_branch'] == 'main'
+            and r['event'] in ('push', 'workflow_dispatch')]
     if not runs or runs[0]['status'] != 'completed' or runs[0]['conclusion'] != 'success':
         return False, tag, last, 'Exact main snapshot has not passed CI yet; retry after CI or on the next schedule.'
     return True, tag, last, 'New main changes with passing CI; build the canonical four APKs.'
@@ -166,7 +167,7 @@ The internal app version remains **{version}** (phone versionCode **{code}**); s
 nightlies may show the same version. Android can reject installing over a higher versionCode.
 
 All four APKs and update-manifest.json are verified together. This prerelease never becomes
-GitHub's latest release and is excluded from the normal in-app updater. The seven most
+GitHub's latest release and is excluded from the normal in-app updater. The {KEEP} most
 recent published nightlies are retained; regular releases are retained unchanged.
 '''
 

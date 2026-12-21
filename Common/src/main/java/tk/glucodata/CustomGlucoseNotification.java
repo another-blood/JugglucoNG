@@ -16,6 +16,9 @@ import android.widget.RemoteViews;
 final class CustomGlucoseNotification {
     private CustomGlucoseNotification() { }
 
+    /** Same length as " · ", so offsets found in the plain text still hold. */
+    private static final String SEPARATOR = "\u2004\u2022\u2004";
+
     static RemoteViews values(Context context, boolean expanded, CharSequence primary,
             int primaryColor, int secondaryColor, int tertiaryColor,
             java.util.List<NotificationChartDrawer.ValueItem> peers, float rate, int arrowColor,
@@ -39,10 +42,10 @@ final class CustomGlucoseNotification {
         bindValue(context, views, R.id.notification_glucose, R.id.notification_glucose_image,
                 styledValue(primary, secondaryColor, tertiaryColor), primaryColor, textSize, textUnit,
                 textPixels, weight, systemFont);
-        // Preserve the old strip's optical spacing: 2.5 units beside arrows,
-        // 8 between sensors, relative to its 22-unit primary text. Fixed dp
-        // margins otherwise dominate the compact/small-font readout.
-        int arrowGap = Math.max(1, Math.round(textPixels * 2.5f / 22f));
+        // Spacing relative to a 22-unit primary text: 5 units beside arrows (2.5
+        // left the arrow closer than the separator dot's gaps), 8 between sensors.
+        // Fixed dp margins otherwise dominate the compact/small-font readout.
+        int arrowGap = Math.max(1, Math.round(textPixels * 5f / 22f));
         int sensorGap = Math.max(1, Math.round(textPixels * 8f / 22f));
         bindArrow(context, views, R.id.notification_arrow, rate, arrowColor,
                 textPixels * 0.8f * safeArrowScale, arrowGap, showArrow, largeArrow);
@@ -66,7 +69,30 @@ final class CustomGlucoseNotification {
         if (!expanded && textPixels + TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 12f, metrics)
                 > 40f * metrics.density) hasStatus = false;
         views.setViewVisibility(R.id.notification_status, hasStatus ? View.VISIBLE : View.GONE);
-        if (hasStatus) views.setTextViewText(R.id.notification_status, status);
+        views.setViewVisibility(R.id.notification_status_image, View.GONE);
+        if (hasStatus) {
+            int statusColor = night ? 0xA6FFFFFF : 0xA6000000;
+            float statusPixels = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 12f, metrics);
+            if (systemFont) {
+                SpannableStringBuilder styled = new SpannableStringBuilder(status);
+                styled.setSpan(new TypefaceSpan(systemBodyFamily(context)), 0, styled.length(),
+                        Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                views.setTextViewText(R.id.notification_status, styled);
+                views.setTextColor(R.id.notification_status, statusColor);
+            } else {
+                // System UI cannot load our bundled font. Use the same painter as the
+                // values, at body size/regular weight, with a single ellipsized line.
+                int widthDp = Math.max(160, context.getResources().getConfiguration().screenWidthDp - 96);
+                int width = Math.round(widthDp * metrics.density);
+                Bitmap bitmap = NotificationValueBitmap.drawStatus(context, status, statusColor, statusPixels, width);
+                views.setViewVisibility(R.id.notification_status, View.GONE);
+                views.setViewVisibility(R.id.notification_status_image, View.VISIBLE);
+                views.setInt(R.id.notification_status_image, "setMaxHeight", (bitmap.getHeight() + 1) / 2);
+                views.setImageViewBitmap(R.id.notification_status_image, bitmap);
+                views.setContentDescription(R.id.notification_status_image, status);
+            }
+        }
+        if (!hasStatus || systemFont) views.setImageViewBitmap(R.id.notification_status_image, null);
         return views;
     }
 
@@ -103,6 +129,11 @@ final class CustomGlucoseNotification {
         return weight == 500 ? "sans-serif-medium" : "sans-serif";
     }
 
+    static String systemBodyFamily(Context context) {
+        int id = context.getResources().getIdentifier("config_bodyFontFamily", "string", "android");
+        return id == 0 ? "sans-serif" : context.getResources().getString(id);
+    }
+
     private static CharSequence styledValue(CharSequence value, int secondary, int tertiary) {
         SpannableStringBuilder text = new SpannableStringBuilder(value == null ? "" : value);
         String plain = text.toString();
@@ -110,6 +141,12 @@ final class CustomGlucoseNotification {
         if (second < 0) return text;
         int third = plain.indexOf(" · ", second + 3);
         int secondEnd = third < 0 ? text.length() : third;
+        // The separator shrinks with the value it introduces; at that size "·" is
+        // a speck above the digits' centre and plain spaces crowd it. "•" sits on
+        // the centre; three-per-em spaces give ink gaps of about half an em, the
+        // hero's, in Plex and system fonts alike (en spaces measured 0.6+).
+        text.replace(second, second + 3, SEPARATOR);
+        if (third >= 0) text.replace(third, third + 3, SEPARATOR);
         text.setSpan(new RelativeSizeSpan(0.7f), second, secondEnd, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
         text.setSpan(new ForegroundColorSpan(secondary), second, secondEnd, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
         if (third >= 0) {
@@ -148,20 +185,15 @@ final class CustomGlucoseNotification {
         views.setViewPadding(id, rtl ? 0 : pixels, 0, rtl ? pixels : 0, 0);
     }
 
-    private static String valueDescription(CharSequence primary,
-            java.util.List<NotificationChartDrawer.ValueItem> peers) {
-        StringBuilder text = new StringBuilder(primary == null ? "" : primary.toString());
-        if (peers != null) for (NotificationChartDrawer.ValueItem peer : peers) {
-            if (peer != null && !peer.text.isEmpty()) text.append(" · ").append(peer.text);
-        }
-        return text.toString();
-    }
-
-    static void apply(android.app.Notification.Builder builder, CharSequence primary,
-            java.util.List<NotificationChartDrawer.ValueItem> peers, CharSequence status,
+    /** Standard title/text only when the user keeps them on: watch companion apps
+     * forward any notification that has them, so each per-reading update reached the
+     * watch (#645). Null leaves the field unset, not empty. The custom views expose the
+     * readout to TalkBack either way, as native text or content descriptions. */
+    static void apply(android.app.Notification.Builder builder, CharSequence title, CharSequence text,
             RemoteViews compact, RemoteViews expanded) {
-        builder.setContentTitle(valueDescription(primary, peers)).setContentText(status == null ? "" : status)
-                .setStyle(new android.app.Notification.DecoratedCustomViewStyle())
+        if (title != null && title.length() > 0) builder.setContentTitle(title);
+        if (text != null && text.length() > 0) builder.setContentText(text);
+        builder.setStyle(new android.app.Notification.DecoratedCustomViewStyle())
                 .setCustomContentView(compact).setCustomBigContentView(expanded);
     }
 

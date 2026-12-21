@@ -118,3 +118,5 @@
 # Typed Health Connect export reflects public DTO getters; retain their API names.
 -keep class androidx.health.connect.client.records.** { public *; }
 -keep class androidx.health.connect.client.units.** { public *; }
+# Looked up by name from native code (g.cpp isManagedDirectStreamSensorId); R8 would otherwise rename it.
+-keep class tk.glucodata.SensorIdentity { public static boolean usesNativeDirectStreamShell(java.lang.String); }

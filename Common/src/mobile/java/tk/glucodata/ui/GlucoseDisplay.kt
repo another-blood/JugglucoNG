@@ -1,15 +1,12 @@
 package tk.glucodata.ui
 
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.TrendingDown
-import androidx.compose.material.icons.rounded.TrendingFlat
-import androidx.compose.material.icons.rounded.TrendingUp
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.res.stringResource
 import tk.glucodata.R
 import kotlin.math.abs
+import tk.glucodata.ui.symbols.Symbols
 
 // Helper to format timestamps or date strings into "Mon 20.05.2024 14:30"
 fun formatSensorTime(rawTime: String): String {
@@ -69,9 +66,9 @@ fun formatSensorTime(rawTime: String): String {
 
 fun getTrendIcon(rate: Float, modifier: Modifier = Modifier): ImageVector =
     when {
-        rate > 0.5f -> Icons.Rounded.TrendingUp
-        rate < -0.5f -> Icons.Rounded.TrendingDown
-        else -> Icons.Rounded.TrendingFlat
+        rate > 0.5f -> Symbols.TrendingUpFilled
+        rate < -0.5f -> Symbols.TrendingDownFilled
+        else -> Symbols.TrendingFlatFilled
     }
 
 @Composable
@@ -92,6 +89,9 @@ fun getDisplayValues(
     val isMmol = if (unit.isNotEmpty()) tk.glucodata.ui.util.GlucoseFormatter.isMmol(unit) else tk.glucodata.ui.util.GlucoseFormatter.isMmolApp()
     val hideInitialWhenCalibrated = calibratedValue != null &&
         tk.glucodata.data.calibration.CalibrationManager.shouldHideInitialWhenCalibrated()
+    // Rows, the hero and the chart tooltip pass the point's own record when it
+    // has one (SealedGlucoseValue, the chart's main line), so equality says it.
+    val calibratedIsRecorded = calibratedValue != null && point.sealedDisplayValue == calibratedValue
     return DisplayValueResolver.resolve(
         autoValue = point.value,
         rawValue = point.rawValue,
@@ -99,7 +99,8 @@ fun getDisplayValues(
         isMmol = isMmol,
         unitLabel = unit,
         calibratedValue = calibratedValue,
-        hideInitialWhenCalibrated = hideInitialWhenCalibrated
+        hideInitialWhenCalibrated = hideInitialWhenCalibrated,
+        calibratedIsRecorded = calibratedIsRecorded
     )
 }
 

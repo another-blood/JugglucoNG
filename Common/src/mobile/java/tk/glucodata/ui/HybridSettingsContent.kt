@@ -11,9 +11,6 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -26,6 +23,8 @@ import androidx.compose.ui.unit.dp
 import tk.glucodata.CloneIceNetworkConfig
 import tk.glucodata.R
 import tk.glucodata.ui.components.*
+import tk.glucodata.ui.components.AppTopBar
+import tk.glucodata.ui.symbols.Symbols
 
 internal data class TurnEndpoint(
     val host: String,
@@ -53,6 +52,7 @@ internal data class HybridDraft(
     val useLocalDiscovery: Boolean,
     val useTurnForStun: Boolean,
     val preferIPv4: Boolean,
+    val allowFallbackServers: Boolean,
 ) {
     val turnPortValue: Int? get() = turnPort.toIntOrNull()?.takeIf { it in 1..65535 }
     val rendezvousPortValue: Int? get() = rendezvousPort.toIntOrNull()?.takeIf { it in 1..65535 }
@@ -79,6 +79,7 @@ internal data class HybridDraft(
         useLocalDiscovery = useLocalDiscovery,
         useTurnForStun = useTurnForStun && turnEndpoint != null,
         preferIPv4 = preferIPv4,
+        allowFallbackServers = allowFallbackServers,
     )
 
     /** Whether this draft names a different TURN server than [saved]. */
@@ -97,7 +98,8 @@ internal data class HybridDraft(
     fun switchesChanged(saved: HybridDraft): Boolean =
         useLocalDiscovery != saved.useLocalDiscovery ||
             useTurnForStun != saved.useTurnForStun ||
-            preferIPv4 != saved.preferIPv4
+            preferIPv4 != saved.preferIPv4 ||
+            allowFallbackServers != saved.allowFallbackServers
 
     val turnValid: Boolean
         get() = !customTurn || (turnHost.isNotBlank() && turnHostValid && turnPortValue != null && turnUserValid && turnPasswordValid)
@@ -118,6 +120,7 @@ internal data class HybridDraft(
             useLocalDiscovery = config.useLocalDiscovery,
             useTurnForStun = config.useTurnForStun,
             preferIPv4 = config.preferIPv4,
+            allowFallbackServers = config.allowFallbackServers,
         )
     }
 }
@@ -143,16 +146,12 @@ internal fun HybridSettingsContent(
     Scaffold(
         contentWindowInsets = WindowInsets(0.dp),
         topBar = {
-            TopAppBar(
-                title = { Text(stringResource(R.string.clone_network_title)) },
-                navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.navigate_back))
-                    }
-                },
+            AppTopBar(
+                title = stringResource(R.string.clone_network_settings),
+                onNavigateBack = onBack,
                 actions = {
-                    IconButton(onClick = { showHelp = true }) {
-                        Icon(Icons.Default.HelpOutline, stringResource(R.string.help))
+                    IconButton(onClick = { showHelp = true }, shapes = IconButtonDefaults.shapes()) {
+                        Icon(Symbols.Help, stringResource(R.string.help))
                     }
                 },
             )
@@ -172,6 +171,7 @@ internal fun HybridSettingsContent(
                 accent = accent,
             )
             Spacer(Modifier.height(2.dp))
+            val anyCustom = draft.customTurn || draft.customRendezvous
             RendezvousServerSetting(
                 draft = draft,
                 saved = saved,
@@ -179,13 +179,36 @@ internal fun HybridSettingsContent(
                 showApply = liveConnection && draft.rendezvousValid && draft.rendezvousChanged(saved),
                 onApply = onApplyRendezvous,
                 accent = accent,
+                lastInGroup = !anyCustom,
             )
+            // Only means something next to a server of the user's own: without
+            // one, the app's servers are all there is.
+            AnimatedVisibility(
+                visible = anyCustom,
+                enter = expandVertically() + fadeIn(),
+                exit = shrinkVertically() + fadeOut(),
+            ) {
+                Column {
+                    Spacer(Modifier.height(2.dp))
+                    SettingsSwitchItem(
+                        title = stringResource(R.string.clone_allow_fallback_servers),
+                        searchAnchor = SettingsSearchAnchors.forRow(R.string.clone_allow_fallback_servers),
+                        subtitle = stringResource(R.string.clone_allow_fallback_servers_desc),
+                        icon = Symbols.AltRouteFilled,
+                        iconTint = accent,
+                        checked = draft.allowFallbackServers,
+                        onCheckedChange = { onDraftChange(draft.copy(allowFallbackServers = it)) },
+                        position = CardPosition.BOTTOM,
+                    )
+                }
+            }
 
             SectionLabel(stringResource(R.string.clone_connection_options))
             SettingsSwitchItem(
                 title = stringResource(R.string.clone_local_short),
+                searchAnchor = SettingsSearchAnchors.forRow(R.string.clone_local_short),
                 subtitle = stringResource(R.string.clone_local_short_desc),
-                icon = Icons.Default.Lan,
+                icon = Symbols.LanFilled,
                 iconTint = accent,
                 checked = draft.useLocalDiscovery,
                 onCheckedChange = { onDraftChange(draft.copy(useLocalDiscovery = it)) },
@@ -195,8 +218,9 @@ internal fun HybridSettingsContent(
             val turnAvailable = draft.turnEndpoint != null
             SettingsSwitchItem(
                 title = stringResource(R.string.clone_stun_short),
+                searchAnchor = SettingsSearchAnchors.forRow(R.string.clone_stun_short),
                 subtitle = stringResource(if (turnAvailable) R.string.clone_stun_short_desc else R.string.clone_stun_needs_server),
-                icon = Icons.Default.Hub,
+                icon = Symbols.HubFilled,
                 iconTint = accent,
                 checked = draft.useTurnForStun && turnAvailable,
                 enabled = turnAvailable,
@@ -206,8 +230,9 @@ internal fun HybridSettingsContent(
             Spacer(Modifier.height(2.dp))
             SettingsSwitchItem(
                 title = stringResource(R.string.clone_prefer_ipv4),
+                searchAnchor = SettingsSearchAnchors.forRow(R.string.clone_prefer_ipv4),
                 subtitle = stringResource(R.string.clone_prefer_ipv4_summary),
-                icon = Icons.Default.SettingsEthernet,
+                icon = Symbols.SettingsEthernetFilled,
                 iconTint = accent,
                 checked = draft.preferIPv4,
                 onCheckedChange = { onDraftChange(draft.copy(preferIPv4 = it)) },
@@ -218,7 +243,7 @@ internal fun HybridSettingsContent(
     if (showHelp) {
         AlertDialog(
             onDismissRequest = { showHelp = false },
-            icon = { Icon(Icons.Default.Hub, null) },
+            icon = { Icon(Symbols.HubFilled, null) },
             title = { Text(stringResource(R.string.clone_network_title)) },
             text = {
                 Text(
@@ -226,7 +251,7 @@ internal fun HybridSettingsContent(
                     Modifier.verticalScroll(rememberScrollState()),
                 )
             },
-            confirmButton = { TextButton(onClick = { showHelp = false }) { Text(stringResource(R.string.ok)) } },
+            confirmButton = { TextButton(onClick = { showHelp = false }, shapes = ButtonDefaults.shapes(), contentPadding = ButtonDefaults.TextButtonContentPadding) { Text(stringResource(R.string.ok)) } },
         )
     }
 }
@@ -244,8 +269,8 @@ private fun ApplyRow(visible: Boolean, onApply: () -> Unit) {
         exit = shrinkVertically() + fadeOut(),
     ) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-            Button(onClick = onApply) {
-                Icon(Icons.Default.Sync, contentDescription = null, modifier = Modifier.size(18.dp))
+            Button(onClick = onApply, shapes = ButtonDefaults.shapes(), contentPadding = ButtonDefaults.ContentPadding) {
+                Icon(Symbols.SyncFilled, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(Modifier.width(8.dp))
                 Text(stringResource(R.string.clone_apply))
             }
@@ -266,16 +291,18 @@ private fun ColumnScope.RendezvousServerSetting(
     showApply: Boolean,
     onApply: () -> Unit,
     accent: androidx.compose.ui.graphics.Color,
+    lastInGroup: Boolean,
 ) {
     DisclosingSwitchCard(
         title = stringResource(R.string.use_custom_rendezvous_server),
+        searchAnchor = SettingsSearchAnchors.forRow(R.string.use_custom_rendezvous_server),
         subtitle = formatNetworkEndpoint(saved.toConfig(CloneIceNetworkConfig()).rendezvousHost, saved.rendezvousPortValue ?: CloneIceNetworkConfig.DEFAULT_RENDEZVOUS_PORT)
             ?: stringResource(R.string.clone_server_default),
-        icon = Icons.Default.Dns,
+        icon = Symbols.DnsFilled,
         iconTint = accent,
         checked = draft.customRendezvous,
         onCheckedChange = { onDraftChange(draft.copy(customRendezvous = it)) },
-        position = if (draft.customRendezvous) CardPosition.MIDDLE else CardPosition.BOTTOM,
+        position = if (lastInGroup) CardPosition.BOTTOM else CardPosition.MIDDLE,
     ) {
         DraftTextField(
             value = draft.rendezvousHost,
@@ -302,13 +329,15 @@ private fun ColumnScope.RendezvousServerSetting(
             val verify = draft.verifyRendezvousCertificate
             SettingsSwitchItem(
                 title = stringResource(R.string.verify_rendezvous_certificate),
+                searchAnchor = SettingsSearchAnchors.forRow(R.string.verify_rendezvous_certificate),
                 subtitle = if (verify) null else stringResource(R.string.verify_rendezvous_certificate_summary),
                 subtitleStyle = if (verify) null else MaterialTheme.typography.bodySmall,
-                icon = Icons.Default.VerifiedUser,
+                icon = Symbols.VerifiedUserFilled,
                 iconTint = if (verify) accent else MaterialTheme.colorScheme.error,
                 checked = verify,
                 onCheckedChange = { onDraftChange(draft.copy(verifyRendezvousCertificate = it)) },
-                position = CardPosition.BOTTOM,
+                // The fallback row always follows while a custom server is set.
+                position = CardPosition.MIDDLE,
             )
         }
     }
@@ -326,9 +355,10 @@ private fun TurnServerSetting(
     var visible by rememberSaveable { mutableStateOf(false) }
     DisclosingSwitchCard(
         title = stringResource(R.string.use_custom_turn_server),
+        searchAnchor = SettingsSearchAnchors.forRow(R.string.use_custom_turn_server),
         subtitle = saved.turnEndpoint?.let { formatNetworkEndpoint(it.host, it.port) }
             ?: stringResource(R.string.mirror_app_turn_server),
-        icon = Icons.Default.CloudQueue,
+        icon = Symbols.CloudQueueFilled,
         iconTint = accent,
         checked = draft.customTurn,
         onCheckedChange = { onDraftChange(draft.copy(customTurn = it)) },
@@ -361,9 +391,9 @@ private fun TurnServerSetting(
             isError = !draft.turnPasswordValid,
             visualTransformation = if (visible) VisualTransformation.None else PasswordVisualTransformation(),
             trailingIcon = {
-                IconButton(onClick = { visible = !visible }) {
+                IconButton(onClick = { visible = !visible }, shapes = IconButtonDefaults.shapes()) {
                     Icon(
-                        if (visible) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                        if (visible) Symbols.VisibilityOffFilled else Symbols.VisibilityFilled,
                         stringResource(if (visible) R.string.hide_password else R.string.show_password),
                     )
                 }

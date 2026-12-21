@@ -1,6 +1,9 @@
 package tk.glucodata.data
 
 import android.content.Context
+import tk.glucodata.data.food.FoodDetailsBackup
+import tk.glucodata.data.food.FoodLibrary
+import tk.glucodata.data.food.FoodLibraryDatabase
 import androidx.room.withTransaction
 import android.net.Uri
 import android.util.Base64
@@ -25,6 +28,12 @@ import java.util.Locale
 
 object SettingsExporter {
     private const val TAG = "SettingsExporter"
+    internal val SECRET_PREFERENCE_FILES = setOf(
+        "lumiflex_cloud", "ican_cloud", "dexcom_share", tk.glucodata.RestrictedMode.PREFS_NAME,
+    )
+
+    internal fun isSecretPreferenceFile(name: String): Boolean =
+        name in SECRET_PREFERENCE_FILES
     internal const val SCHEMA = "tk.glucodata.settings-export"
     private const val SCHEMA_VERSION = 4
 
@@ -248,7 +257,7 @@ object SettingsExporter {
 
         prefFiles.forEach { file ->
             val name = file.name.removeSuffix(".xml")
-            if (name=="wear_restore_receipt") return@forEach
+            if (isSecretPreferenceFile(name) || name=="wear_restore_receipt") return@forEach
             val values = JSONObject()
             context.getSharedPreferences(name, Context.MODE_PRIVATE)
                 .all
@@ -269,7 +278,7 @@ object SettingsExporter {
     }
 
     private fun runtimeKey(key: String) =
-        listOf("anytime_","sibionics_","mq_","aidex_").any { key.startsWith(it) }
+        listOf("anytime_","sibionics_","mq_","aidex_","medtrum_").any { key.startsWith(it) }
 
     // v3 carries verified replay inputs in the catalog. A whole raw cache may contain
     // samples deleted from Room and must not be smuggled back in archived preferences.
@@ -283,20 +292,23 @@ object SettingsExporter {
         for (key in values.keySet()) if (runtimeKey(key) && !(includeArchives && archived(key) && !key.contains("anytime_raw_history_"))) values.remove(key)
     }
 
-    private fun importSharedPreferences(
+    internal fun importSharedPreferences(
         context: Context,
         exportedPreferences: JSONObject
     ): Pair<Int, Int> {
-        val importedNames = exportedPreferences.keySet()
+        val importedNames = exportedPreferences.keySet().filterNot(::isSecretPreferenceFile)
+        fun historyKey(key: String) = key.startsWith("algorithmAppliedMode_") ||
+            key.startsWith("algorithmEverAdaptive_") || key.startsWith("algorithmSourceBootstrapped_")
         var importedValueCount = 0
         importedNames.sorted().forEach { name ->
-            if (name=="wear_restore_receipt") return@forEach
+            if (isSecretPreferenceFile(name) || name=="wear_restore_receipt") return@forEach
             val entry = exportedPreferences.optJSONObject(name) ?: return@forEach
             val values = entry.optJSONObject("values") ?: JSONObject()
             val editor = context.getSharedPreferences(name, Context.MODE_PRIVATE).edit()
             // A backup is not proof that a particular patch is still attached. The
             // archived evidence lives in the catalog. Reconnect through the driver.
             values.keySet().sorted().forEach value@{ key ->
+                if (name == "AiDexNativePrefs" && historyKey(key)) return@value
                 if (name=="tk.glucodata_preferences" && runtimeKey(key) && !archived(key)) return@value
                 if (name=="wear_calibration_boundaries") {
                     val starts=context.getSharedPreferences(name,Context.MODE_PRIVATE).getString(key,"").orEmpty()
@@ -445,7 +457,9 @@ object SettingsExporter {
 
     private suspend fun buildJournalData(context: Context): JSONObject {
         val journalDao = HistoryDatabase.getInstance(context).journalDao()
+        val (foods, details) = FoodLibrary(journalDao, FoodLibraryDatabase.getInstance(context).foodDetailsDao()).snapshot()
         return JSONObject()
+            .put(FoodDetailsBackup.KEY, FoodDetailsBackup.toJson(details))
             .put(
                 "entries",
                 JSONArray().also { array ->
@@ -461,7 +475,7 @@ object SettingsExporter {
             .put(
                 "foods",
                 JSONArray().also { array ->
-                    journalDao.getFoods().forEach { array.put(it.toJson()) }
+                    foods.forEach { array.put(it.toJson()) }
                 }
             )
             .put(
@@ -487,11 +501,15 @@ object SettingsExporter {
         val cloneTombstones = journalData.optJSONArray("cloneTombstones").toCloneTombstones()
         val journalDao = HistoryDatabase.getInstance(context).journalDao()
 
-        return HistoryDatabase.getInstance(context).withTransaction {
+        val details = FoodDetailsBackup.fromJson(journalData.optJSONArray(FoodDetailsBackup.KEY))
+        val merged = HistoryDatabase.getInstance(context).withTransaction {
             val inUse=journalDao.getEntries().mapTo(hashSetOf()) { it.id }
             journalDao.insertTombstonesIfAbsent(cloneTombstones.filterNot { it.entryId in inUse })
             JournalRestore.merge(journalDao,entries,foods,insulinPresets)
         }
+        if (details.isNotEmpty()) FoodLibrary(journalDao, FoodLibraryDatabase.getInstance(context).foodDetailsDao())
+            .mergeDetails(merged.foodIds, details)
+        return merged
     }
 
     private fun JournalEntryEntity.toJson(): JSONObject {

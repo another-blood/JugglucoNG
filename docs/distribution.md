@@ -19,6 +19,12 @@ continues to use the existing `thekeyfile`, `thepassword`, `thekeyalias`,
 `thekeypassword` Gradle properties; no new local keystore is needed. Use an
 absolute `thekeyfile` path. Never paste signing values into commands or logs.
 
+Canonical builds also require `JUGGLUCO_TURN_SERVERS`, a JSON array of relay-only
+credentials described below. This restores the bundled TURN fallback removed
+from production builds in 1.2.3. Missing/empty credentials stop the build before
+Gradle; every configured host, username and password must also be present in
+each requested APK's `libg.so`, for every selected ABI, before staging succeeds.
+
 Verified outputs are in `build/dist/<target>/`. Only the requested variants are
 staged/reported. A failed build clears the previous distribution for that target.
 Raw `Common/build/outputs/apk` can still contain older variants; do not upload
@@ -36,7 +42,7 @@ both ABIs. Additional Gradle options can follow the target, e.g. `--offline
 
 The environments are configured in the repository:
 
-- `production-signing`: **main branch only**, four signing secrets, licensing flag.
+- `production-signing`: **main branch only**, four signing secrets, TURN input, licensing flag.
 - `production-pr-review`: **main controller only**, approval by `ctqvva`, admin
   bypass disabled, **no secrets**. Approval covers one immutable PR source snapshot.
 - `nightly-publication`: **main branch only**, no reviewer and no secrets;
@@ -53,6 +59,7 @@ enter these environment secrets (never repository secrets):
 | `ANDROID_STORE_PASSWORD` | Existing `thepassword` |
 | `ANDROID_KEY_ALIAS` | Existing `thekeyalias` |
 | `ANDROID_KEY_PASSWORD` | Existing `thekeypassword` |
+| `CLONE_TURN_SERVERS_JSON` | JSON array of credentialed UDP TURN relays, as below |
 
 Base64 is encoding, not encryption. Enter it through GitHub's secret UI or pipe
 it directly into `gh secret set --env production-signing`; do not save it in the
@@ -60,6 +67,89 @@ checkout or terminal output. The build decodes into a temporary file with privat
 permissions, removes it on exit, and passes the existing Gradle properties via
 step-local environment variables. No signing material reaches the publication
 job or artifacts.
+
+### Bundled Clone TURN fallback
+
+`CLONE_TURN_SERVERS_JSON` remains the required legacy fallback input in the
+protected `production-signing` environment. Existing two-entry secrets keep
+working. To deploy a larger pool, set the optional `CLONE_TURN_POOL_JSON` secret;
+new builds prefer it, while older build controllers keep using the legacy input.
+The pool accepts 1–16 entries and tries two per ICE agent. For example:
+
+```json
+[
+  {"host":"relay-a.example.org","port":3478,"username":"relay-user","password":"relay-password","transport":"udp","provider":"provider-a","region":"global"},
+  {"host":"relay-b.example.org","port":443,"username":"relay-user","password":"relay-password","transport":"tls","provider":"provider-b","region":"europe"}
+]
+```
+
+`transport` is `udp` (the default), `tcp`, or `tls`. `provider` and `region` are
+optional short identifiers used to diversify the two active choices. Global
+provider endpoints can route to their nearest region; explicit regional hosts
+must actually accept the supplied account's credentials. A list of hostnames
+alone is not usable TURN redundancy. Avoid depending on a trial's quota as the
+only provider.
+
+The app keeps a custom TURN server in the pool alongside the bundled backups.
+It prefers transport/provider diversity, retains the current pair through
+rendezvous-only retries, and rotates through every entry after failed ICE
+attempts. Successful connections retain their pair for the next reconnect.
+The native library still uses at most two allocations per agent. TCP and TLS
+use a generation-owned loopback adapter; libjuice retains TURN authentication,
+permissions and allocation handling. TLS always validates the chain and hostname,
+independently of the custom rendezvous certificate setting.
+The stream adapter rejects TURN redirects that would change its transport;
+another pool entry can recover without silently dropping TLS.
+
+For local canonical builds, set `JUGGLUCO_TURN_SERVERS` or the preferred
+`JUGGLUCO_TURN_POOL` from a private file without printing it. Both trusted-main
+builds and approved PR builds receive the protected secrets. Ordinary CI uses
+synthetic credentials. `build-dist.sh` generates private headers under ignored
+`build/private`, removes them on exit, and checks the APK libraries before staging.
+Generated headers, native intermediate objects and configuration must not be
+uploaded as artifacts. Relay credentials are intentionally present in APKs.
+
+Optional Twilio support uses `CLONE_TWILIO_ACCOUNT_JSON` in the same protected
+environment, passed locally as `JUGGLUCO_TWILIO_ACCOUNT`:
+
+```json
+{"sid":"AC<32 hexadecimal digits>","auth_token":"replace-with-account-token"}
+```
+
+This optional input generates a separate private header. It keeps the account
+values out of Git, **but embeds the account authentication in the APK**; GitHub
+Secrets do not prevent extraction from an installed app. Enable it only for an
+account whose owner authorizes that distribution. No credential-issuing server
+operated by the app maintainer is required. The app fetches short-lived TURN
+credentials over verified HTTPS in the background, refreshes before expiry,
+backs off on failures, and never offers expired credentials. A failed token API
+or revoked account leaves the independent static relay pool available. On a cold
+start the static relays work immediately; Twilio joins a subsequent ICE attempt
+once its token is ready, without interrupting a held rendezvous request.
+Twilio adds global UDP/TCP/TLS endpoints and TLS backups pinned to Frankfurt,
+Dublin, Ashburn, Umatilla, Singapore, Tokyo, Mumbai, Sydney and São Paulo, using
+the [documented NTS region names and TLS ports](https://www.twilio.com/docs/stun-turn/regions).
+The [global endpoint selects a low-latency region](https://www.twilio.com/docs/stun-turn/api#global-low-latency-gll-and-region-pinning).
+
+`python3 tools/test-clone-turn.py --streams` tests authenticated allocation and
+bidirectional delivery over UDP, TCP and TLS with direct peer UDP blocked, one
+rejected relay, and an all-rejected negative control. It also exercises provider
+rotation, stale generations, token expiry and nonblocking refresh.
+The TLS case delays its handshake to exercise queued request retransmissions,
+and a separate TLS case blocks external UDP on both peers.
+Run `python3 tools/test-turn-stream.py` for fragmented/coalesced frames, TLS trust /
+hostname rejection, and cancellation during a held TLS handshake.
+`python3 tools/test-context-https.py` checks complete HTTP replies across TLS
+records, length/chunked/close framing, and bounded cancellation/truncation.
+HTTPS signaling/token replies allow up to 32 KiB of headers/trailers and 1 MiB
+of body; incomplete replies fail without exposing partial data as success.
+
+For a bounded live provider test, supply a private `JUGGLUCO_TURN_LIVE_JSON` array
+using the same relay-entry schema, then run `python3 tools/test-clone-turn.py --live`.
+The diagnostic passes credentials through standard input, not command arguments,
+and requires selected relay routes plus bidirectional delivery. It does not replace
+a real two-phone test across different networks or a long-running Android sleep /
+network-switch test.
 
 All callers of `signed-build.yml` must retain `secrets: inherit`: GitHub currently
 resolves the reusable job's environment secrets as empty without explicit secret
@@ -131,14 +221,16 @@ on the requesting PR/issue with a direct artifact ZIP link, its expiry, the exac
 source commit and a test-build warning. Download requires GitHub sign-in. A rerun
 updates the same bot reply; failed/rejected builds never post a ready link.
 Workflow dispatch continues to use the run's Artifacts section. The reply job runs
-only trusted main code, has `issues: write` and `actions: read`, and has no signing
-secrets or `contents: write`. Signing jobs retain read-only repository permissions.
+only trusted main code, has `issues: write` and `pull-requests: write` for issue/PR
+replies plus `actions: read`, and has no signing secrets or `contents: write`.
+The Actions App token needs the PR scope even though timeline comments use the
+`issues/.../comments` API. Signing jobs retain read-only repository permissions.
 
 ## Automated nightlies
 
 **Nightly prerelease** runs daily at **00:23 UTC / 05:23 Asia/Yekaterinburg**.
 GitHub's scheduler can run late. Only the captured official main SHA is eligible;
-its push CI must have passed. If that SHA matches the last successfully published
+its push or manually dispatched CI must have passed. If that SHA matches the last successfully published
 nightly, the expensive build and signing jobs are skipped. A queued older snapshot
 is also skipped; divergent main history fails for inspection. All commits merged
 to main count as changes, including build/documentation changes. A failed build
@@ -163,9 +255,9 @@ Signing uses the existing main-only `production-signing` environment. The separa
 `nightly-publication` job has `contents: write` and no signing material. Unlike a
 regular release, publication has no approval gate: requesting unattended nightlies
 authorizes publication of these trusted main snapshots. PR signing still requires
-its separate owner gate. No new secrets are needed.
+its separate owner gate. The same protected TURN input is used for nightly builds.
 
-The **seven most recent published nightlies** are retained. Cleanup deletes only
+The **three most recent published nightlies** are retained. Cleanup deletes only
 this automation's marked, dated prereleases and their tags; it preserves regular
 releases, unrelated prereleases, drafts, and any pinned vendor baseline. Retention
 also runs on skipped-build days so failed cleanup can recover. This keeps normal
@@ -202,6 +294,46 @@ existing `make-update-manifest.sh`, and validates manifest contents against APKs
 The schema remains 1, with only the two phone entries; Wear stays out of the
 phone updater. Names match existing releases exactly. The default release is
 latest even with an `-Alpha` name, matching 1.2.2; prerelease is explicit.
+Generated release notes compare against GitHub's latest published non-prerelease,
+including when the new version is marked prerelease. Nightlies and other
+prereleases cannot become that changelog baseline. Nightly notes keep their
+separate previous-nightly comparison.
+
+After successful versioned publication, the workflow refreshes the README's
+marked download links and version button. The primary download is the newest
+published versioned release, **including prereleases** and excluding nightlies or
+drafts; all four links use the existing versioned APK names from that release.
+The download button shows that release's version. A secondary button links to
+nightly builds. Promoting a prerelease keeps the same version and APK links,
+so the README needs no change for promotion.
+
+The existing updater filters out GitHub prereleases but scans **all** non-prereleases,
+not just GitHub's "Latest" release. Keeping a version prerelease is the compatible
+way to hold it back from installed clients while offering it for manual download.
+`--latest=false` is not an updater holdback, and removing the manifest is insufficient
+because older clients can fall back to APK filenames. README selection does not
+change release flags or updater eligibility. Release-note comparison continues to
+use the last non-prerelease, independently of manual download selection.
+
+To promote an existing release, open GitHub Releases, edit it, clear **This is a
+pre-release**, and choose **Update release**. This makes the same APK eligible for
+the app updater without rebuilding or renaming it.
+
+**Refresh README downloads** handles manual publication/promotion and independent
+retries. Both update paths read the README and version button at the same main
+commit, preserve unrelated edits, and publish both files in one commit. A
+non-fast-forward ref update fails safely if main changes concurrently. They use
+`contents: write` and `actions: write` to dispatch the existing read-only main CI
+for a bot README commit; no new credentials or signing secrets are involved.
+Nightlies still require passing CI at the exact main SHA. For a local documentation
+edit, run `python3 scripts/dist/update-readme-downloads.py --local`.
+
+The post-publication refresh and standalone refresh share the `readme-downloads`
+job concurrency group. Each selects the latest release after acquiring that
+lock, so a delayed older event cannot roll links back after a newer refresh.
+The helper also captures main before reading releases. CI retry uses the newest
+matching main push/dispatch run, as nightly selection does: a newer failed or
+cancelled run requires a retry even when an older run succeeded.
 
 Signing has `contents: read`. Only the separate approved publication job has
 `contents: write`. That job creates a draft at the captured SHA, uploads the four
@@ -220,43 +352,53 @@ an APK does not grant approval authority. No signing job has `contents: write`.
 
 The initial `scripts/dist/build-inputs.json` inventories **32 files / 43,099,388 bytes**:
 17 `armeabi-v7a` and 15 `arm64-v8a` libraries under `Common/src/main/jniLibs`.
-These are the exact ignored inputs consumed by `build-dist.sh all` to reproduce
-its existing JNI payload, including legacy libraries that may no longer have an
-active sensor caller. This change does not remove or reinterpret those libraries.
+That original set included legacy libraries without active callers. The current
+inventory retains **13 files / 19,315,513 bytes**: six ARM64 and seven ARM32 inputs.
+See the [per-library retirement audit](obsolete-native-libraries.md) for the
+21 removed paths and the actively used Libre `libnative.so` executable retained
+after auditing its recovery/import consumers.
 
-Every file matches byte-for-byte the corresponding entry in **all four** existing
-1.2.2-Alpha APKs. Restoration downloads the already-public primary phone APK,
-checks its pinned SHA-256 (`ec2d0acfe564c24623ab2e22b83a76864210c39e19e0c9ca0bd0026622abac00`),
+Those initial files matched byte-for-byte the corresponding entries in **all four**
+1.2.2-Alpha APKs. The current baseline is the published **1.2.3-Alpha** primary phone
+APK, which supplied `libCALCULATION.so` for both ARM ABIs and contained the former
+**34 files / 44,216,417 bytes** input set. Its pin remains unchanged after retirement.
+Restoration downloads that APK and checks its whole-file SHA-256 from the inventory,
 then extracts only explicitly named library entries and checks size/hash again.
 No dynamic library from dependency AARs or locally compiled `libg.so`/`libnative.so`
 is extracted. `--apk <downloaded-source.apk>` supports offline restoration.
 An existing different local file is never overwritten.
 
-No private assets repo, download token, secret archive or new proprietary upload
-is needed. Keep that historical release asset available: a missing or changed
+No private assets repo, download token, secret archive or standalone binary upload
+is needed. Keep the pinned release asset available: a missing or changed
 source fails closed. Use the lifecycle commands below when legitimate input versions change; do not
 edit hashes by hand or silently follow the latest release. File hashes
 are public metadata, not binary contents or credentials.
 
-The ARM inventory contains `libinit`, `libcalibrat2`, `libcalibrate` (v7a only),
-`liblibre3extension`, `libcrl_dp`, `libalgorithm-jni`, `libcgat-lib`, `libscannative`,
-`libmarsxlog`, `libmmkv`, `libobjectbox-jni`, `libmodpng`, `libmodft2`, `libmodpdfium`,
-`libjniPdfium`, `libc++_shared`, and `libgetuiext3` (v7a only). Neither x86 ABI is
+The ARM inventory contains `libCALCULATION`, `libinit`, `libcalibrat2`,
+`libcalibrate` (v7a only), `liblibre3extension`, `libcrl_dp`, and `libc++_shared`.
+`removedFiles` prevents restoration from bringing retired inputs back into a
+clean checkout; stale inputs fail distribution preflight. Gradle excludes retired
+names from all JNI sources, and APK verification rejects those names in any ABI,
+including libraries arriving from transitive AARs. An exact ABI/path explicitly
+re-added to the active inventory is exempt from retirement exclusions and must
+still match its inventoried hash; copies in other ABIs stay blocked. Neither x86 ABI is
 part of the distribution. The redundant `src/libre3/jniLibs` source is inactive;
 `src/wearSi/jniLibs` points to an empty old mobileSi directory locally. The Gradle
 Sibionics vendor exclusion patterns contribute no files in the active inventory.
 Public native source/submodule and Maven dependencies supply all other inputs.
 
-**Licensing is unresolved:** the checkout does not provide redistribution grants
-or exact source-app provenance for these vendor inputs. Existing public APKs prove
-availability and byte identity, not permission. The licensing flag deliberately
-requires the owner to resolve that decision before new APK distribution.
+The owner has enabled the redistribution approval flag and, on 2026-10-07,
+explicitly confirmed redistribution rights for the two `libCALCULATION.so` copies
+supplied from Juggluco 11.3.0-log. This records the owner's authorization; existing
+public APKs and checksums alone do not establish licensing rights. Review rights
+and provenance again when adding or replacing vendor inputs.
 
 Two other ignored local inputs exist: `net/ICE/turnservers.local.hpp` and
 `twilio.local.hpp`. They are optional credential overrides, **not required build
 inputs**, and are intentionally never restored. Canonical distributions define
 `JUGGLUCO_DISTRIBUTION` so native code ignores these local headers even on the
-owner's checkout; users can configure their TURN server in app settings. Ordinary
+owner's checkout; they instead require the explicit relay-only TURN input above.
+Users can configure their TURN server in app settings. Ordinary
 local Gradle development builds retain the optional overrides. No contents or
 credential hashes from these headers are recorded.
 
@@ -321,6 +463,14 @@ fresh checkout before restoring. Keep removal entries until the file is explicit
 re-added by the updater; they prevent stale packaging even after rebasing.
 
 ### Example: CareSens Air (`libCALCULATION.so`, PR #542)
+
+The vendor-only bootstrap below is now complete: the owner-authorized copies are
+inside the published 1.2.3-Alpha prerelease and pinned in the inventory. Fresh
+checkouts can run `scripts/restore-build-inputs.sh` normally. Rebase the driver PR
+onto this baseline, request `/build-dist phone` on that PR and approve its exact
+head to test it before merging the driver. The baseline release itself contains
+the libraries but does **not** include the Air driver. The following describes
+the procedure used to establish it, and applies to the next new library/hash.
 
 Rebase the driver PR onto current main first so it contains the current canonical
 build scripts. In that checkout, restore the existing inputs **before** adding

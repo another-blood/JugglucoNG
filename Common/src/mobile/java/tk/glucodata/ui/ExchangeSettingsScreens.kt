@@ -2,9 +2,16 @@
 
 package tk.glucodata.ui
 
+import tk.glucodata.ui.components.RevealSettingsSearchAnchor
+import androidx.compose.foundation.lazy.rememberLazyListState
+import tk.glucodata.ui.components.AdaptiveButtonRow
+import tk.glucodata.ui.components.IconButtonTooltip
+import androidx.compose.material3.IconButtonDefaults
+import androidx.compose.material3.ButtonDefaults
 import android.content.Intent
 import android.net.Uri
 import android.widget.Toast
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
@@ -17,40 +24,11 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.ArrowBack
-import androidx.compose.material.icons.filled.Autorenew
-import androidx.compose.material.icons.filled.AccessTime
-import androidx.compose.material.icons.filled.BluetoothSearching
-import androidx.compose.material.icons.filled.CheckCircle
-import androidx.compose.material.icons.filled.Devices
-import androidx.compose.material.icons.filled.Edit
-import androidx.compose.material.icons.filled.ExpandLess
-import androidx.compose.material.icons.filled.ExpandMore
-import androidx.compose.material.icons.filled.Hub
-import androidx.compose.material.icons.filled.Info
-import androidx.compose.material.icons.filled.Key
-import androidx.compose.material.icons.filled.Language
-import androidx.compose.material.icons.filled.Link
-import androidx.compose.material.icons.filled.Lock
-import androidx.compose.material.icons.filled.NotificationImportant
-import androidx.compose.material.icons.filled.OpenInNew
-import androidx.compose.material.icons.filled.PhoneAndroid
-import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material.icons.filled.SettingsEthernet
-import androidx.compose.material.icons.filled.Share
-import androidx.compose.material.icons.filled.Shield
-import androidx.compose.material.icons.filled.SwapHoriz
-import androidx.compose.material.icons.filled.Sync
-import androidx.compose.material.icons.filled.Visibility
-import androidx.compose.material.icons.filled.VisibilityOff
-import androidx.compose.material.icons.filled.Watch
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.TextButton
@@ -60,14 +38,16 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.BasicAlertDialog
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -79,6 +59,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
@@ -94,12 +75,17 @@ import java.util.Date
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import tk.glucodata.ui.components.AppTopBar
 import tk.glucodata.webserver.WebServerCertificate
 import tk.glucodata.Applic
 import tk.glucodata.AutoSensorSwitch
+import tk.glucodata.WearToggleSync
+import tk.glucodata.MessageSender
 import tk.glucodata.GoogleServices
 import tk.glucodata.Natives
+import tk.glucodata.NotificationForwardingSettings
 import tk.glucodata.Notify
+import tk.glucodata.PeriodicGlucoseUpdates
 import tk.glucodata.R
 import tk.glucodata.SuperGattCallback
 import tk.glucodata.WatchInterop
@@ -114,6 +100,7 @@ import tk.glucodata.ui.components.SettingsSwitchItem
 import tk.glucodata.ui.components.StyledSwitch
 import tk.glucodata.ui.components.cardShape
 import androidx.compose.foundation.text.KeyboardActions
+import tk.glucodata.ui.symbols.Symbols
 
 @Composable
 fun WatchSettingsScreen(navController: NavController) {
@@ -121,10 +108,20 @@ fun WatchSettingsScreen(navController: NavController) {
 
     var watchdripEnabled by rememberSaveable { mutableStateOf(Natives.getwatchdrip()) }
     var gadgetBridgeEnabled by rememberSaveable { mutableStateOf(Natives.getgadgetbridge()) }
-    var notifyEnabled by rememberSaveable { mutableStateOf(WatchInterop.isNotifyEnabled()) }
-    var separateEnabled by rememberSaveable { mutableStateOf(Natives.getSeparate()) }
     var wearOsEnabled by rememberSaveable { mutableStateOf(WatchInterop.isWearOsEnabled()) }
     var kerfstokEnabled by rememberSaveable { mutableStateOf(Natives.getusegarmin()) }
+    var forwardingMode by rememberSaveable { mutableIntStateOf(NotificationForwardingSettings.mode(context)) }
+    var showForwardingModeDialog by rememberSaveable { mutableStateOf(false) }
+    var showForwardingIntervalDialog by rememberSaveable { mutableStateOf(false) }
+    val applyForwardingMode: (Int) -> Unit = { mode ->
+        if (mode != forwardingMode) {
+            forwardingMode = mode
+            NotificationForwardingSettings.setMode(context, mode)
+            // Periodic modes send the current reading right away.
+            PeriodicGlucoseUpdates.onSettingChanged(mode > 0)
+            Notify.showoldglucose()
+        }
+    }
     var showHelp by rememberSaveable { mutableStateOf(false) }
     val gmsAvailable = remember { GoogleServices.isPlayServicesAvailable(Applic.app) }
     val wearConfigEnabled = wearOsEnabled && gmsAvailable
@@ -133,35 +130,42 @@ fun WatchSettingsScreen(navController: NavController) {
     Scaffold(
         contentWindowInsets = androidx.compose.foundation.layout.WindowInsets(0.dp),
         topBar = {
-            TopAppBar(
-                title = { Text(stringResource(R.string.watches)) },
-                navigationIcon = {
-                    IconButton(onClick = { navController.popBackStack() }) {
-                        Icon(Icons.Filled.ArrowBack, contentDescription = null)
+            AppTopBar(
+                title = stringResource(R.string.watches),
+                onNavigateBack = { navController.popBackStack() },
+                actions = {
+                    IconButtonTooltip(stringResource(R.string.helpname)) {
+                        IconButton(onClick = { showHelp = true }, shapes = IconButtonDefaults.shapes()) {
+                            Icon(Symbols.InfoFilled, contentDescription = stringResource(R.string.helpname))
+                        }
                     }
                 },
-                actions = {
-                    IconButton(onClick = { showHelp = true }) {
-                        Icon(Icons.Filled.Info, contentDescription = stringResource(R.string.helpname))
-                    }
-                }
             )
         }
     ) { padding ->
+        val listState = rememberLazyListState()
+        RevealSettingsSearchAnchor(
+            listState,
+            setOf(
+                SettingsSearchAnchors.forRow(R.string.watch_forwarding_title),
+                SettingsSearchAnchors.forRow(R.string.watch_forwarding_interval_title),
+            )
+        )
         LazyColumn(
+            state = listState,
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding),
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 24.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             item("watch_transport_section") {
-                SectionLabel("Transport", topPadding = 0.dp)
+                SectionLabel(stringResource(R.string.watch_transport_section), topPadding = 0.dp)
                 Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     SettingsSwitchItem(
                         title = "Watchdrip",
                         checked = watchdripEnabled,
-                        icon = Icons.Filled.Watch,
+                        icon = Symbols.WatchFilled,
                         iconTint = MaterialTheme.colorScheme.tertiary,
                         position = CardPosition.TOP,
                         onCheckedChange = {
@@ -174,9 +178,9 @@ fun WatchSettingsScreen(navController: NavController) {
                     SettingsSwitchItem(
                         title = "GadgetBridge",
                         checked = gadgetBridgeEnabled,
-                        icon = Icons.Filled.Hub,
+                        icon = Symbols.HubFilled,
                         iconTint = MaterialTheme.colorScheme.tertiary,
-                        position = CardPosition.MIDDLE,
+                        position = CardPosition.BOTTOM,
                         onCheckedChange = {
                             gadgetBridgeEnabled = it
                             Natives.setgadgetbridge(it)
@@ -184,29 +188,6 @@ fun WatchSettingsScreen(navController: NavController) {
                             // The watch mirrors these switches; tell it now
                             // rather than leave it a cycle behind.
                             tk.glucodata.WearToggleSync.push()
-                        }
-                    )
-                    SettingsSwitchItem(
-                        title = stringResource(R.string.notify),
-                        checked = notifyEnabled,
-                        icon = Icons.Filled.NotificationImportant,
-                        iconTint = MaterialTheme.colorScheme.tertiary,
-                        position = CardPosition.MIDDLE,
-                        onCheckedChange = {
-                            notifyEnabled = it
-                            WatchInterop.setNotifyEnabled(it)
-                        }
-                    )
-                    SettingsSwitchItem(
-                        title = stringResource(R.string.separate),
-                        checked = separateEnabled,
-                        icon = Icons.Filled.Devices,
-                        iconTint = MaterialTheme.colorScheme.tertiary,
-                        position = CardPosition.BOTTOM,
-                        onCheckedChange = {
-                            separateEnabled = it
-                            Notify.alertseparate = it
-                            Natives.setSeparate(it)
                         }
                     )
                 }
@@ -217,16 +198,16 @@ fun WatchSettingsScreen(navController: NavController) {
                 Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     SettingsSwitchItem(
                         title = "WearOS",
-                        subtitle = if (gmsAvailable) "Enable Wear OS message transport" else "Google Play Services unavailable",
+                        subtitle = if (gmsAvailable) stringResource(R.string.watch_wearos_enable_desc) else stringResource(R.string.watch_gms_unavailable),
                         checked = wearOsEnabled,
-                        icon = Icons.Filled.Watch,
+                        icon = Symbols.WatchFilled,
                         iconTint = MaterialTheme.colorScheme.primary,
                         position = CardPosition.TOP,
                         onCheckedChange = { enabled ->
                             if (!gmsAvailable && enabled) {
                                 Toast.makeText(
                                     context,
-                                    "Google Play Services unavailable on this device",
+                                    context.getString(R.string.watch_gms_unavailable_device),
                                     Toast.LENGTH_LONG
                                 ).show()
                                 return@SettingsSwitchItem
@@ -241,11 +222,11 @@ fun WatchSettingsScreen(navController: NavController) {
                     SettingsItem(
                         title = stringResource(R.string.config),
                         subtitle = if (wearConfigEnabled) {
-                            "WearOS device and routing settings"
+                            stringResource(R.string.watch_wearos_config_desc)
                         } else {
-                            "Enable WearOS to configure routes"
+                            stringResource(R.string.watch_wearos_config_disabled)
                         },
-                        icon = Icons.Filled.Settings,
+                        icon = Symbols.SettingsFilled,
                         iconTint = MaterialTheme.colorScheme.primary,
                         position = CardPosition.BOTTOM,
                         modifier = Modifier.alpha(if (wearConfigEnabled) 1f else 0.55f),
@@ -263,9 +244,9 @@ fun WatchSettingsScreen(navController: NavController) {
                 Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     SettingsSwitchItem(
                         title = "Garmin Connect IQ",
-                        subtitle = "Kerfstok transport bridge",
+                        subtitle = stringResource(R.string.watch_kerfstok_bridge),
                         checked = kerfstokEnabled,
-                        icon = Icons.Filled.CheckCircle,
+                        icon = Symbols.CheckCircleFilled,
                         iconTint = MaterialTheme.colorScheme.secondary,
                         position = CardPosition.TOP,
                         onCheckedChange = { enabled ->
@@ -279,11 +260,11 @@ fun WatchSettingsScreen(navController: NavController) {
                     SettingsItem(
                         title = stringResource(R.string.status),
                         subtitle = if (garminStatusEnabled) {
-                            "Connection status and pairing"
+                            stringResource(R.string.watch_garmin_status_desc)
                         } else {
-                            "Enable Kerfstok to view status"
+                            stringResource(R.string.watch_garmin_enable_hint)
                         },
-                        icon = Icons.Filled.Link,
+                        icon = Symbols.LinkFilled,
                         iconTint = MaterialTheme.colorScheme.secondary,
                         position = CardPosition.BOTTOM,
                         modifier = Modifier.alpha(if (garminStatusEnabled) 1f else 0.55f),
@@ -296,18 +277,133 @@ fun WatchSettingsScreen(navController: NavController) {
                 }
             }
 
+            // What watch and band companion apps get to read from the phone notification.
+            item("watch_forwarding_section") {
+                SectionLabel(stringResource(R.string.watch_forwarding_section), topPadding = 0.dp)
+                val forwardingChoice = NotificationForwardingSettings.choice(forwardingMode)
+                val intervalChosen = forwardingChoice == NotificationForwardingSettings.MODE_INTERVAL
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    SettingsItem(
+                        title = stringResource(R.string.watch_forwarding_title),
+                        searchAnchor = SettingsSearchAnchors.forRow(R.string.watch_forwarding_title),
+                        subtitle = watchForwardingChoiceLabel(forwardingChoice),
+                        icon = Symbols.SendFilled,
+                        iconTint = MaterialTheme.colorScheme.tertiary,
+                        position = if (intervalChosen) CardPosition.TOP else CardPosition.SINGLE,
+                        animatePosition = true,
+                        onClick = { showForwardingModeDialog = true }
+                    )
+                    if (intervalChosen) {
+                        SettingsItem(
+                            title = stringResource(R.string.watch_forwarding_interval_title),
+                            searchAnchor = SettingsSearchAnchors.forRow(R.string.watch_forwarding_interval_title),
+                            subtitle = pluralStringResource(R.plurals.watch_forwarding_minutes, forwardingMode, forwardingMode),
+                            icon = Symbols.TimerFilled,
+                            iconTint = MaterialTheme.colorScheme.tertiary,
+                            position = CardPosition.BOTTOM,
+                            animatePosition = true,
+                            onClick = { showForwardingIntervalDialog = true }
+                        )
+                    }
+                }
+            }
         }
+    }
+    if (showForwardingModeDialog) {
+        val choice = NotificationForwardingSettings.choice(forwardingMode)
+        WatchForwardingPickerDialog(
+            title = stringResource(R.string.watch_forwarding_title),
+            options = NotificationForwardingSettings.MODE_CHOICES.map { watchForwardingChoiceLabel(it) to it },
+            selected = choice,
+            onSelect = {
+                showForwardingModeDialog = false
+                applyForwardingMode(NotificationForwardingSettings.modeForChoice(context, it))
+            },
+            onDismiss = { showForwardingModeDialog = false }
+        )
+    }
+    if (showForwardingIntervalDialog) {
+        WatchForwardingPickerDialog(
+            title = stringResource(R.string.watch_forwarding_interval_title),
+            options = NotificationForwardingSettings.INTERVAL_CHOICES.map {
+                pluralStringResource(R.plurals.watch_forwarding_minutes, it, it) to it
+            },
+            selected = forwardingMode,
+            onSelect = {
+                showForwardingIntervalDialog = false
+                applyForwardingMode(it)
+            },
+            onDismiss = { showForwardingIntervalDialog = false }
+        )
     }
     if (showHelp) {
         InAppHelpDialog(
             title = stringResource(R.string.watches),
             lines = listOf(
-                "Enable WearOS to use watch message transport in this app.",
-                "Use Config to pick a watch node and set direct sensor routing.",
-                "Garmin Connect IQ works through Kerfstok and has separate status controls."
+                stringResource(R.string.watch_help_wearos),
+                stringResource(R.string.watch_help_config),
+                stringResource(R.string.watch_help_garmin),
+                stringResource(R.string.watch_help_forwarding)
             ),
             onDismiss = { showHelp = false }
         )
+    }
+}
+
+@Composable
+private fun watchForwardingChoiceLabel(choice: Int): String = stringResource(
+    when (choice) {
+        NotificationForwardingSettings.MODE_STANDARD_TEXT -> R.string.watch_forwarding_standard
+        NotificationForwardingSettings.MODE_EVERY_READING -> R.string.watch_forwarding_every_reading
+        NotificationForwardingSettings.MODE_INTERVAL -> R.string.watch_forwarding_interval
+        else -> R.string.watch_forwarding_alarms_only
+    }
+)
+
+@Composable
+private fun WatchForwardingPickerDialog(
+    title: String,
+    options: List<Pair<String, Int>>,
+    selected: Int,
+    onSelect: (Int) -> Unit,
+    onDismiss: () -> Unit
+) {
+    BasicAlertDialog(onDismissRequest = onDismiss) {
+        Surface(
+            shape = MaterialTheme.shapes.extraLarge,
+            tonalElevation = 6.dp,
+            color = MaterialTheme.colorScheme.surfaceContainerHigh
+        ) {
+            Column(modifier = Modifier.padding(top = 16.dp, bottom = 8.dp)) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.headlineSmall,
+                    modifier = Modifier.padding(horizontal = 24.dp, vertical = 8.dp)
+                )
+                options.forEach { (label, value) ->
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 56.dp)
+                            .clickable { onSelect(value) }
+                            .padding(horizontal = 24.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        RadioButton(selected = selected == value, onClick = null)
+                        Spacer(Modifier.width(16.dp))
+                        Text(label, style = MaterialTheme.typography.bodyLarge)
+                    }
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 24.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.End
+                ) {
+                    TextButton(onClick = onDismiss, shapes = ButtonDefaults.shapes(), contentPadding = ButtonDefaults.TextButtonContentPadding) { Text(stringResource(R.string.cancel)) }
+                }
+            }
+        }
     }
 }
 
@@ -326,7 +422,7 @@ fun WearOsConfigScreen(navController: NavController) {
     var autoSwitch by rememberSaveable { mutableStateOf(AutoSensorSwitch.isEnabled()) }
     var refreshingNodes by remember { mutableStateOf(false) }
     var syncStatus by remember { mutableStateOf(WatchInterop.getWearSyncStatus()) }
-    val claimRevision by WearSensorClaimStatus.revision.collectAsState()
+    val claimRevision by WearSensorClaimStatus.revision.collectAsStateWithLifecycle()
 
     fun applyNodes(latest: List<WatchInterop.WearNodeInfo>) {
         nodes = latest
@@ -344,6 +440,8 @@ fun WearOsConfigScreen(navController: NavController) {
             }
             applyNodes(latest)
             syncStatus = WatchInterop.getWearSyncStatus()
+            // The watch can flip this too, and a saved copy outlives the screen.
+            autoSwitch = AutoSensorSwitch.isEnabled()
         } finally {
             refreshingNodes = false
         }
@@ -384,6 +482,8 @@ fun WearOsConfigScreen(navController: NavController) {
     // known native host first was circular: applying the routing is what creates
     // that host, so both switches sat greyed out forever on a fresh pairing.
     val canSetDirect = selectedAppInstalled
+    // Off is always reachable, so a watch that is gone cannot pin it on.
+    val canChangeAutoSwitch = autoSwitch || (selected != null && canSetDirect)
     val canSetNums = selectedAppInstalled
     // Both directions apply immediately. Turning direct mode on used to change
     // nothing until "Sync now" was pressed, and the state was overwritten by the
@@ -419,7 +519,21 @@ fun WearOsConfigScreen(navController: NavController) {
 
     fun updateAutoSwitch(enabled: Boolean) {
         autoSwitch = enabled
-        val node = selected ?: return
+        val node = selected
+        if (node == null) {
+            // Turning it off is a phone setting and needs no selected watch.
+            // Broadcast it anyway: discovery may simply not have finished, and
+            // a reachable watch must not stay armed until its next sync.
+            // Turning it on does need one, to send the sensor's setup to.
+            if (!enabled) {
+                // Stored now, not from a coroutine: this screen's scope dies on
+                // back, and a cancelled launch would leave it switched on. The
+                // broadcast goes on the app-wide scope for the same reason.
+                AutoSensorSwitch.setEnabled(false)
+                MessageSender.scope.launch { WearToggleSync.push() }
+            }
+            return
+        }
         scope.launch {
             val ok = withContext(Dispatchers.IO) {
                 WatchInterop.setAutoSensorSwitch(node.id, enabled)
@@ -454,7 +568,7 @@ fun WearOsConfigScreen(navController: NavController) {
         }
     }
     fun timeStatus(timeMs: Long): String = if (timeMs <= 0L) {
-        "Never"
+        context.getString(R.string.never)
     } else {
         DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(timeMs))
     }
@@ -462,35 +576,43 @@ fun WearOsConfigScreen(navController: NavController) {
     Scaffold(
         contentWindowInsets = androidx.compose.foundation.layout.WindowInsets(0.dp),
         topBar = {
-            TopAppBar(
-                title = { Text("WearOS config") },
-                navigationIcon = {
-                    IconButton(onClick = { navController.popBackStack() }) {
-                        Icon(Icons.Filled.ArrowBack, contentDescription = null)
+            AppTopBar(
+                title = stringResource(R.string.wearos_config_title),
+                onNavigateBack = { navController.popBackStack() },
+                actions = {
+                    IconButtonTooltip(stringResource(R.string.refresh)) {
+                        IconButton(onClick = { refreshNodes() }, enabled = !refreshingNodes, shapes = IconButtonDefaults.shapes()) {
+                            Icon(Symbols.RefreshFilled, contentDescription = stringResource(R.string.refresh))
+                        }
                     }
                 },
-                actions = {
-                    IconButton(onClick = { refreshNodes() }, enabled = !refreshingNodes) {
-                        Icon(Icons.Filled.Refresh, contentDescription = null)
-                    }
-                }
             )
         }
     ) { padding ->
+        val listState = rememberLazyListState()
+        RevealSettingsSearchAnchor(
+            listState,
+            setOf(
+                SettingsSearchAnchors.forRow(R.string.wear_auto_sensor_switch),
+                SettingsSearchAnchors.forRow(R.string.wear_direct_sensor_on_watch),
+                SettingsSearchAnchors.forRow(R.string.watch_enter_amounts),
+            )
+        )
         LazyColumn(
+            state = listState,
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding),
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 24.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             item("wear_nodes") {
-                SectionLabel("Watch status", topPadding = 0.dp)
+                SectionLabel(stringResource(R.string.watch_status_section), topPadding = 0.dp)
                 if (nodes.isEmpty()) {
                     SettingsItem(
-                        title = "No Wear OS watches found",
-                        subtitle = "Tap refresh after opening Juggluco on the watch",
-                        icon = Icons.Filled.BluetoothSearching,
+                        title = stringResource(R.string.watch_none_found),
+                        subtitle = stringResource(R.string.watch_none_found_hint),
+                        icon = Symbols.BluetoothSearchingFilled,
                         iconTint = MaterialTheme.colorScheme.tertiary
                     )
                 } else {
@@ -528,7 +650,7 @@ fun WearOsConfigScreen(navController: NavController) {
                             SettingsItem(
                                 title = node.displayName,
                                 subtitle = appSubtitle,
-                                icon = if (node.isGalaxy) Icons.Filled.Watch else Icons.Filled.Devices,
+                                icon = if (node.isGalaxy) Symbols.WatchFilled else Symbols.DevicesFilled,
                                 iconTint = when {
                                     !node.appInstalled -> MaterialTheme.colorScheme.error
                                     isSelected -> MaterialTheme.colorScheme.primary
@@ -539,7 +661,7 @@ fun WearOsConfigScreen(navController: NavController) {
                                 trailingContent = {
                                     if (isSelected) {
                                         Icon(
-                                            Icons.Filled.CheckCircle,
+                                            Symbols.CheckCircleFilled,
                                             contentDescription = null,
                                             tint = MaterialTheme.colorScheme.primary
                                         )
@@ -552,7 +674,7 @@ fun WearOsConfigScreen(navController: NavController) {
             }
 
             item("wear_routing") {
-                SectionLabel("Routing", topPadding = 0.dp)
+                SectionLabel(stringResource(R.string.watch_routing_section), topPadding = 0.dp)
                 Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     // Say which phase the handoff is in, so a switch that is on
                     // while the phone still owns Bluetooth reads as "waiting",
@@ -566,15 +688,16 @@ fun WearOsConfigScreen(navController: NavController) {
                     }
                     SettingsItem(
                         title = stringResource(R.string.wear_auto_sensor_switch),
+                        searchAnchor = SettingsSearchAnchors.forRow(R.string.wear_auto_sensor_switch),
                         subtitle = if (autoSwitch) {
                             stringResource(R.string.wear_auto_sensor_switch_on_desc)
                         } else {
                             stringResource(R.string.wear_auto_sensor_switch_off_desc)
                         },
-                        icon = Icons.Filled.SwapHoriz,
+                        icon = Symbols.SwapHorizFilled,
                         iconTint = MaterialTheme.colorScheme.tertiary,
                         position = CardPosition.TOP,
-                        onClick = if (selected != null && canSetDirect) {
+                        onClick = if (canChangeAutoSwitch) {
                             { updateAutoSwitch(!autoSwitch) }
                         } else {
                             null
@@ -582,23 +705,24 @@ fun WearOsConfigScreen(navController: NavController) {
                         trailingContent = {
                             StyledSwitch(
                                 checked = autoSwitch,
-                                onCheckedChange = if (selected != null && canSetDirect) {
+                                onCheckedChange = if (canChangeAutoSwitch) {
                                     { updateAutoSwitch(it) }
                                 } else {
                                     null
                                 },
-                                enabled = selected != null && canSetDirect
+                                enabled = canChangeAutoSwitch
                             )
                         }
                     )
                     SettingsItem(
                         title = stringResource(R.string.wear_direct_sensor_on_watch),
+                        searchAnchor = SettingsSearchAnchors.forRow(R.string.wear_direct_sensor_on_watch),
                         subtitle = (if (directOnWatch) {
                             stringResource(R.string.wear_direct_sensor_watch_desc)
                         } else {
                             stringResource(R.string.wear_direct_sensor_phone_desc)
                         }) + "\n" + handoffPhase,
-                        icon = if (directOnWatch) Icons.Filled.Watch else Icons.Filled.PhoneAndroid,
+                        icon = if (directOnWatch) Symbols.WatchFilled else Symbols.PhoneAndroidFilled,
                         iconTint = MaterialTheme.colorScheme.primary,
                         position = CardPosition.MIDDLE,
                         onClick = if (selected != null && canSetDirect) {
@@ -619,13 +743,14 @@ fun WearOsConfigScreen(navController: NavController) {
                         }
                     )
                     SettingsItem(
-                        title = "Enter amounts on watch",
+                        title = stringResource(R.string.watch_enter_amounts),
+                        searchAnchor = SettingsSearchAnchors.forRow(R.string.watch_enter_amounts),
                         subtitle = if (enterOnWatch) {
-                            "Entries made on the watch are stored and synced to the phone."
+                            stringResource(R.string.watch_enter_amounts_on)
                         } else {
-                            "Amounts can only be entered on the phone."
+                            stringResource(R.string.watch_enter_amounts_off)
                         },
-                        icon = Icons.Filled.Edit,
+                        icon = Symbols.EditFilled,
                         iconTint = MaterialTheme.colorScheme.primary,
                         position = CardPosition.BOTTOM,
                         onClick = if (selected != null && canSetNums) {
@@ -649,12 +774,12 @@ fun WearOsConfigScreen(navController: NavController) {
             }
 
             item("wear_actions") {
-                SectionLabel("Actions", topPadding = 0.dp)
+                SectionLabel(stringResource(R.string.actions_section), topPadding = 0.dp)
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     FilledTonalButton(
                         onClick = {
                             if (selected == null) {
-                                Toast.makeText(context, "No watch selected", Toast.LENGTH_SHORT).show()
+                                Toast.makeText(context, context.getString(R.string.watch_none_selected), Toast.LENGTH_SHORT).show()
                             } else {
                                 scope.launch {
                                     val routingOk = withContext(Dispatchers.IO) {
@@ -672,15 +797,17 @@ fun WearOsConfigScreen(navController: NavController) {
                         },
                         enabled = selectedAppInstalled,
                         modifier = Modifier.fillMaxWidth(),
+                        shapes = ButtonDefaults.shapes(),
+                        contentPadding = ButtonDefaults.ContentPadding,
                     ) {
-                        Icon(Icons.Filled.Sync, contentDescription = null)
+                        Icon(Symbols.SyncFilled, contentDescription = null)
                         Spacer(Modifier.width(8.dp))
-                        Text("Sync now")
+                        Text(stringResource(R.string.watch_sync_now))
                     }
                     OutlinedButton(
                         onClick = {
                             if (selected == null) {
-                                Toast.makeText(context, "No watch selected", Toast.LENGTH_SHORT).show()
+                                Toast.makeText(context, context.getString(R.string.watch_none_selected), Toast.LENGTH_SHORT).show()
                             } else {
                                 scope.launch {
                                     val ok = withContext(Dispatchers.IO) {
@@ -696,15 +823,17 @@ fun WearOsConfigScreen(navController: NavController) {
                         },
                         enabled = selectedAppInstalled,
                         modifier = Modifier.fillMaxWidth(),
+                        shapes = ButtonDefaults.shapes(),
+                        contentPadding = ButtonDefaults.ContentPadding,
                     ) {
-                        Icon(Icons.Filled.Refresh, contentDescription = null)
+                        Icon(Symbols.RefreshFilled, contentDescription = null)
                         Spacer(Modifier.width(8.dp))
-                        Text("Restart watch app")
+                        Text(stringResource(R.string.watch_restart_app))
                     }
                     OutlinedButton(
                         onClick = {
                             if (selected == null) {
-                                Toast.makeText(context, "No watch selected", Toast.LENGTH_SHORT).show()
+                                Toast.makeText(context, context.getString(R.string.watch_none_selected), Toast.LENGTH_SHORT).show()
                             } else {
                                 scope.launch {
                                     val ok = withContext(Dispatchers.IO) {
@@ -720,14 +849,18 @@ fun WearOsConfigScreen(navController: NavController) {
                         },
                         enabled = selectedAppInstalled,
                         modifier = Modifier.fillMaxWidth(),
+                        shapes = ButtonDefaults.shapes(),
+                        contentPadding = ButtonDefaults.ContentPadding,
                     ) {
-                        Icon(Icons.Filled.Settings, contentDescription = null)
+                        Icon(Symbols.SettingsFilled, contentDescription = null)
                         Spacer(Modifier.width(8.dp))
-                        Text("Send defaults")
+                        Text(stringResource(R.string.watch_send_defaults))
                     }
                     TextButton(
                         onClick = { uriHandler.openUri("https://www.juggluco.nl/JugglucoWearOS/intro/index.html") },
                         modifier = Modifier.fillMaxWidth(),
+                        shapes = ButtonDefaults.shapes(),
+                        contentPadding = ButtonDefaults.TextButtonContentPadding,
                     ) {
                         Text(stringResource(R.string.helpname))
                     }
@@ -752,63 +885,69 @@ fun GarminStatusScreen(navController: NavController) {
     Scaffold(
         contentWindowInsets = androidx.compose.foundation.layout.WindowInsets(0.dp),
         topBar = {
-            TopAppBar(
-                title = { Text("Garmin status") },
-                navigationIcon = {
-                    IconButton(onClick = { navController.popBackStack() }) {
-                        Icon(Icons.Filled.ArrowBack, contentDescription = null)
+            AppTopBar(
+                title = stringResource(R.string.garmin_status_title),
+                onNavigateBack = { navController.popBackStack() },
+                actions = {
+                    IconButtonTooltip(stringResource(R.string.refresh)) {
+                        IconButton(onClick = { refreshSnapshot() }, shapes = IconButtonDefaults.shapes()) {
+                            Icon(Symbols.RefreshFilled, contentDescription = stringResource(R.string.refresh))
+                        }
                     }
                 },
-                actions = {
-                    IconButton(onClick = { refreshSnapshot() }) {
-                        Icon(Icons.Filled.Refresh, contentDescription = null)
-                    }
-                }
             )
         }
     ) { padding ->
+        val listState = rememberLazyListState()
+        RevealSettingsSearchAnchor(
+            listState,
+            setOf(
+                SettingsSearchAnchors.forRow(R.string.darkmode),
+            )
+        )
         LazyColumn(
+            state = listState,
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding),
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 24.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             item("garmin_status") {
-                SectionLabel("State", topPadding = 0.dp)
+                SectionLabel(stringResource(R.string.garmin_state_section), topPadding = 0.dp)
                 Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     SettingsItem(
-                        title = "SDK ready",
-                        subtitle = if (snapshot.sdkReady) "Yes" else "No",
-                        icon = Icons.Filled.CheckCircle,
+                        title = stringResource(R.string.garmin_sdk_ready),
+                        subtitle = if (snapshot.sdkReady) stringResource(R.string.answer_yes) else stringResource(R.string.answer_no),
+                        icon = Symbols.CheckCircleFilled,
                         iconTint = if (snapshot.sdkReady) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
                         position = CardPosition.TOP
                     )
                     SettingsItem(
-                        title = "Registered",
-                        subtitle = if (snapshot.registered) "Yes" else "No",
-                        icon = Icons.Filled.Link,
+                        title = stringResource(R.string.garmin_registered),
+                        subtitle = if (snapshot.registered) stringResource(R.string.answer_yes) else stringResource(R.string.answer_no),
+                        icon = Symbols.LinkFilled,
                         iconTint = if (snapshot.registered) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
                         position = CardPosition.MIDDLE
                     )
                     SettingsItem(
-                        title = "Last send",
-                        subtitle = "${formatEpoch(snapshot.sendTimeMs)} • ${snapshot.sendStatus}",
-                        icon = Icons.Filled.Sync,
+                        title = stringResource(R.string.garmin_last_send),
+                        subtitle = "${formatEpoch(snapshot.sendTimeMs, stringResource(R.string.never))} · ${snapshot.sendStatus}",
+                        icon = Symbols.SyncFilled,
                         iconTint = MaterialTheme.colorScheme.tertiary,
                         position = CardPosition.MIDDLE
                     )
                     SettingsItem(
-                        title = "Last received",
-                        subtitle = formatEpoch(snapshot.receivedTimeMs),
-                        icon = Icons.Filled.CheckCircle,
+                        title = stringResource(R.string.garmin_last_received),
+                        subtitle = formatEpoch(snapshot.receivedTimeMs, stringResource(R.string.never)),
+                        icon = Symbols.CheckCircleFilled,
                         iconTint = MaterialTheme.colorScheme.tertiary,
                         position = CardPosition.MIDDLE
                     )
                     SettingsItem(
-                        title = "Queued messages",
-                        subtitle = if (snapshot.waitingQueue) "Waiting" else "Empty",
-                        icon = Icons.Filled.Hub,
+                        title = stringResource(R.string.garmin_queued_messages),
+                        subtitle = if (snapshot.waitingQueue) stringResource(R.string.garmin_queue_waiting) else stringResource(R.string.garmin_queue_empty),
+                        icon = Symbols.HubFilled,
                         iconTint = MaterialTheme.colorScheme.tertiary,
                         position = CardPosition.BOTTOM
                     )
@@ -816,7 +955,7 @@ fun GarminStatusScreen(navController: NavController) {
             }
 
             item("garmin_actions") {
-                SectionLabel("Actions", topPadding = 0.dp)
+                SectionLabel(stringResource(R.string.actions_section), topPadding = 0.dp)
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(
                         onClick = {
@@ -828,9 +967,11 @@ fun GarminStatusScreen(navController: NavController) {
                             ).show()
                             refreshSnapshot()
                         },
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier.fillMaxWidth(),
+                        shapes = ButtonDefaults.shapes(),
+                        contentPadding = ButtonDefaults.ContentPadding
                     ) {
-                        Icon(Icons.Filled.Refresh, contentDescription = null)
+                        Icon(Symbols.RefreshFilled, contentDescription = null)
                         Spacer(Modifier.width(8.dp))
                         Text(stringResource(R.string.reinit))
                     }
@@ -844,9 +985,11 @@ fun GarminStatusScreen(navController: NavController) {
                             ).show()
                             refreshSnapshot()
                         },
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier.fillMaxWidth(),
+                        shapes = ButtonDefaults.shapes(),
+                        contentPadding = ButtonDefaults.ContentPadding
                     ) {
-                        Icon(Icons.Filled.Sync, contentDescription = null)
+                        Icon(Symbols.SyncFilled, contentDescription = null)
                         Spacer(Modifier.width(8.dp))
                         Text(stringResource(R.string.sync))
                     }
@@ -860,17 +1003,20 @@ fun GarminStatusScreen(navController: NavController) {
                             ).show()
                             refreshSnapshot()
                         },
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier.fillMaxWidth(),
+                        shapes = ButtonDefaults.shapes(),
+                        contentPadding = ButtonDefaults.ContentPadding
                     ) {
-                        Icon(Icons.Filled.PlayArrow, contentDescription = null)
+                        Icon(Symbols.PlayArrowFilled, contentDescription = null)
                         Spacer(Modifier.width(8.dp))
                         Text(stringResource(R.string.sendqueue))
                     }
                     SettingsSwitchItem(
                         title = stringResource(R.string.darkmode),
-                        subtitle = "Kerfstok watch UI",
+                        searchAnchor = SettingsSearchAnchors.forRow(R.string.darkmode),
+                        subtitle = stringResource(R.string.kerfstok_watch_ui),
                         checked = kerfstokDark,
-                        icon = Icons.Filled.Shield,
+                        icon = Symbols.ShieldFilled,
                         iconTint = MaterialTheme.colorScheme.primary,
                         onCheckedChange = {
                             kerfstokDark = it
@@ -884,17 +1030,21 @@ fun GarminStatusScreen(navController: NavController) {
                                 Toast.makeText(context, context.getString(R.string.wentwrong), Toast.LENGTH_SHORT).show()
                             }
                         },
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier.fillMaxWidth(),
+                        shapes = ButtonDefaults.shapes(),
+                        contentPadding = ButtonDefaults.ContentPadding
                     ) {
-                        Icon(Icons.Filled.OpenInNew, contentDescription = null)
+                        Icon(Symbols.OpenInNewFilled, contentDescription = null)
                         Spacer(Modifier.width(8.dp))
                         Text(stringResource(R.string.getkerfstok))
                     }
                     OutlinedButton(
                         onClick = { uriHandler.openUri("https://www.juggluco.nl/Jugglucohelp/garminconfig.html") },
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier.fillMaxWidth(),
+                        shapes = ButtonDefaults.shapes(),
+                        contentPadding = ButtonDefaults.ContentPadding
                     ) {
-                        Icon(Icons.Filled.Info, contentDescription = null)
+                        Icon(Symbols.InfoFilled, contentDescription = null)
                         Spacer(Modifier.width(8.dp))
                         Text(stringResource(R.string.helpname))
                     }
@@ -1169,38 +1319,46 @@ fun WebServerSettingsScreen(navController: NavController) {
     Scaffold(
         contentWindowInsets = androidx.compose.foundation.layout.WindowInsets(0.dp),
         topBar = {
-            TopAppBar(
-                title = { Text(stringResource(R.string.webserver)) },
-                navigationIcon = {
-                    IconButton(onClick = { navController.popBackStack() }) {
-                        Icon(Icons.Filled.ArrowBack, contentDescription = null)
+            AppTopBar(
+                title = stringResource(R.string.webserver),
+                onNavigateBack = { navController.popBackStack() },
+                actions = {
+                    IconButtonTooltip(stringResource(R.string.helpname)) {
+                        IconButton(onClick = { showHelp = true }, shapes = IconButtonDefaults.shapes()) {
+                            Icon(Symbols.InfoFilled, contentDescription = stringResource(R.string.helpname))
+                        }
                     }
                 },
-                actions = {
-                    IconButton(onClick = { showHelp = true }) {
-                        Icon(Icons.Filled.Info, contentDescription = stringResource(R.string.helpname))
-                    }
-                }
             )
         }
     ) { padding ->
+        val listState = rememberLazyListState()
+        RevealSettingsSearchAnchor(
+            listState,
+            setOf(
+                SettingsSearchAnchors.forRow(R.string.localonly),
+                SettingsSearchAnchors.forRow(R.string.port),
+                SettingsSearchAnchors.forRow(R.string.usessl),
+            )
+        )
         LazyColumn(
+            state = listState,
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding),
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 24.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             item("web_master") {
                 MasterSwitchCard(
                     title = stringResource(R.string.active),
-                    subtitle = if (active) "Web server is running" else "Web server is paused",
+                    subtitle = if (active) stringResource(R.string.webserver_running) else stringResource(R.string.webserver_paused),
                     checked = active,
                     onCheckedChange = {
                         active = it
                         Natives.setusexdripwebserver(it)
                     },
-                    icon = Icons.Filled.Language
+                    icon = Symbols.LanguageFilled
                 )
             }
 
@@ -1228,11 +1386,13 @@ fun WebServerSettingsScreen(navController: NavController) {
                         onDone = { applyCurrentInputs(showErrors = true) }
                     ),
                     trailingIcon = {
-                        IconButton(enabled = childEnabled, onClick = { showSecret = !showSecret }) {
-                            Icon(
-                                imageVector = if (showSecret) Icons.Filled.Visibility else Icons.Filled.VisibilityOff,
-                                contentDescription = null
-                            )
+                        IconButtonTooltip(if (showSecret) stringResource(R.string.hide_password) else stringResource(R.string.show_password)) {
+                            IconButton(enabled = childEnabled, onClick = { showSecret = !showSecret }, shapes = IconButtonDefaults.shapes()) {
+                                Icon(
+                                    imageVector = if (showSecret) Symbols.VisibilityFilled else Symbols.VisibilityOffFilled,
+                                    contentDescription = if (showSecret) stringResource(R.string.hide_password) else stringResource(R.string.show_password)
+                                )
+                            }
                         }
                     }
                 )
@@ -1247,9 +1407,10 @@ fun WebServerSettingsScreen(navController: NavController) {
                 ) {
                     SettingsSwitchItem(
                         title = stringResource(R.string.localonly),
-                        subtitle = "Restrict server to localhost",
+                        searchAnchor = SettingsSearchAnchors.forRow(R.string.localonly),
+                        subtitle = stringResource(R.string.webserver_local_only_desc),
                         checked = localOnly,
-                        icon = Icons.Filled.Devices,
+                        icon = Symbols.DevicesFilled,
                         iconTint = MaterialTheme.colorScheme.secondary,
                         position = CardPosition.TOP,
                         enabled = childEnabled,
@@ -1261,7 +1422,8 @@ fun WebServerSettingsScreen(navController: NavController) {
 
                     SettingsItem(
                         title = stringResource(R.string.port),
-                        icon = Icons.Filled.SettingsEthernet,
+                        searchAnchor = SettingsSearchAnchors.forRow(R.string.port),
+                        icon = Symbols.SettingsEthernetFilled,
                         iconTint = MaterialTheme.colorScheme.secondary,
                         position = CardPosition.MIDDLE,
                         trailingContent = {
@@ -1280,26 +1442,27 @@ fun WebServerSettingsScreen(navController: NavController) {
                                 ),
                                 modifier = Modifier
                                     .width(96.dp)
-                                    .height(52.dp)
+                                    .heightIn(min = 52.dp)
                             )
                         }
                     )
 
                     SettingsItem(
                         title = stringResource(R.string.usessl),
+                        searchAnchor = SettingsSearchAnchors.forRow(R.string.usessl),
                         subtitle = stringResource(R.string.webserver_https_subtitle),
-                        icon = Icons.Filled.Lock,
+                        icon = Symbols.LockFilled,
                         iconTint = MaterialTheme.colorScheme.primary,
                         position = CardPosition.MIDDLE,
                         onClick = if (childEnabled) ({ sslExpanded = !sslExpanded }) else null,
                         trailingContent = {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Icon(
-                                    imageVector = if (sslExpanded) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
+                                    imageVector = if (sslExpanded) Symbols.ExpandLessFilled else Symbols.ExpandMoreFilled,
                                     contentDescription = null,
                                     tint = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
-                                Spacer(Modifier.width(10.dp))
+                                Spacer(Modifier.width(8.dp))
                                 StyledSwitch(
                                     checked = sslEnabled,
                                     onCheckedChange = if (childEnabled) ({ setSslEnabled(it) }) else null,
@@ -1318,8 +1481,8 @@ fun WebServerSettingsScreen(navController: NavController) {
                             Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(horizontal = 12.dp, vertical = 10.dp),
-                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
                                 val installed = certificate
                                 // Loopback-only means no LAN name is in play, so
@@ -1418,32 +1581,40 @@ fun WebServerSettingsScreen(navController: NavController) {
                                         Button(
                                             onClick = onPrimary,
                                             enabled = primaryEnabled,
-                                            modifier = Modifier.weight(1f)
+                                            modifier = Modifier.weight(1f),
+                                            shapes = ButtonDefaults.shapes(),
+                                            contentPadding = ButtonDefaults.ContentPadding
                                         ) { Text(primaryLabel) }
                                     } else {
                                         FilledTonalButton(
                                             onClick = onPrimary,
                                             enabled = primaryEnabled,
-                                            modifier = Modifier.weight(1f)
+                                            modifier = Modifier.weight(1f),
+                                            shapes = ButtonDefaults.shapes(),
+                                            contentPadding = ButtonDefaults.ContentPadding
                                         ) { Text(primaryLabel) }
                                     }
                                     OutlinedButton(
                                         onClick = { showCertificateExport = true },
                                         enabled = primaryEnabled && installed != null,
-                                        modifier = Modifier.weight(1f)
+                                        modifier = Modifier.weight(1f),
+                                        shapes = ButtonDefaults.shapes(),
+                                        contentPadding = ButtonDefaults.ContentPadding
                                     ) { Text(stringResource(R.string.webserver_cert_export)) }
                                     OutlinedButton(
                                         onClick = { showCertificateImport = true },
                                         enabled = primaryEnabled,
-                                        modifier = Modifier.weight(1f)
+                                        modifier = Modifier.weight(1f),
+                                        shapes = ButtonDefaults.shapes(),
+                                        contentPadding = ButtonDefaults.ContentPadding
                                     ) { Text(stringResource(R.string.webserver_cert_import)) }
                                 }
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
                                     Text(
-                                        text = "SSL ${context.getString(R.string.port)}",
+                                        text = stringResource(R.string.ssl_port),
                                         style = MaterialTheme.typography.labelLarge,
                                         modifier = Modifier.weight(1f)
                                     )
@@ -1461,7 +1632,7 @@ fun WebServerSettingsScreen(navController: NavController) {
                                         ),
                                         modifier = Modifier
                                             .width(96.dp)
-                                            .height(52.dp)
+                                            .heightIn(min = 52.dp)
                                     )
                                 }
                             }
@@ -1494,7 +1665,7 @@ fun WebServerSettingsScreen(navController: NavController) {
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     Icon(
-                                        Icons.Filled.AccessTime,
+                                        Symbols.AccessTimeFilled,
                                         contentDescription = null,
                                         tint = MaterialTheme.colorScheme.secondary
                                     )
@@ -1512,7 +1683,7 @@ fun WebServerSettingsScreen(navController: NavController) {
                                 enabled = childEnabled,
                                 modifier = Modifier
                                     .width(82.dp)
-                                    .height(50.dp),
+                                    .heightIn(min = 52.dp),
                                 singleLine = true,
                                 textStyle = MaterialTheme.typography.bodyMedium,
                                 keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
@@ -1540,7 +1711,7 @@ fun WebServerSettingsScreen(navController: NavController) {
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(horizontal = 12.dp, vertical = 12.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Column(modifier = Modifier.weight(1f)) {
@@ -1552,42 +1723,48 @@ fun WebServerSettingsScreen(navController: NavController) {
                                 )
                                 if (!localOnly && lanBaseUrl == null) {
                                     Text(
-                                        text = "Wi-Fi IP unavailable, using loopback URL.",
+                                        text = stringResource(R.string.webserver_wifi_unavailable),
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.error
                                     )
                                 } else if (!localOnly) {
                                     Text(
-                                        text = "Loopback: $localBaseUrl",
+                                        text = stringResource(R.string.webserver_loopback, localBaseUrl),
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
                                 }
                             }
-                            IconButton(
-                                enabled = childEnabled,
-                                onClick = { shareUrl(rootUrl) }
-                            ) {
-                                Icon(Icons.Filled.Share, contentDescription = stringResource(R.string.sendto))
+                            IconButtonTooltip(stringResource(R.string.sendto)) {
+                                IconButton(
+                                    enabled = childEnabled,
+                                    onClick = { shareUrl(rootUrl) },
+                                    shapes = IconButtonDefaults.shapes()
+                                ) {
+                                    Icon(Symbols.ShareFilled, contentDescription = stringResource(R.string.sendto))
+                                }
                             }
                         }
 
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        AdaptiveButtonRow {
                             OutlinedButton(
                                 onClick = { openUrl(currentUrl) },
                                 enabled = childEnabled,
-                                modifier = Modifier.weight(1f)
-                            ) { Text("Current") }
+                                shapes = ButtonDefaults.shapes(),
+                                contentPadding = ButtonDefaults.ContentPadding
+                            ) { Text(stringResource(R.string.webserver_endpoint_current)) }
                             OutlinedButton(
                                 onClick = { openUrl(entriesUrl) },
                                 enabled = childEnabled,
-                                modifier = Modifier.weight(1f)
-                            ) { Text("Entries") }
+                                shapes = ButtonDefaults.shapes(),
+                                contentPadding = ButtonDefaults.ContentPadding
+                            ) { Text(stringResource(R.string.webserver_endpoint_entries)) }
                             OutlinedButton(
                                 onClick = { openUrl(reportUrl) },
                                 enabled = childEnabled,
-                                modifier = Modifier.weight(1f)
-                            ) { Text("Report") }
+                                shapes = ButtonDefaults.shapes(),
+                                contentPadding = ButtonDefaults.ContentPadding
+                            ) { Text(stringResource(R.string.webserver_endpoint_report)) }
                         }
                     }
                 }
@@ -1606,18 +1783,22 @@ fun WebServerSettingsScreen(navController: NavController) {
                     )
                     OutlinedButton(
                         onClick = { exportCertificate(includePrivateKey = false) },
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier.fillMaxWidth(),
+                        shapes = ButtonDefaults.shapes(),
+                        contentPadding = ButtonDefaults.ContentPadding
                     ) {
-                        Icon(Icons.Filled.Shield, contentDescription = null)
+                        Icon(Symbols.ShieldFilled, contentDescription = null)
                         Spacer(Modifier.width(8.dp))
                         Text(stringResource(R.string.webserver_cert_export_certificate))
                     }
                     Spacer(Modifier.height(4.dp))
                     OutlinedButton(
                         onClick = { exportCertificate(includePrivateKey = true) },
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier.fillMaxWidth(),
+                        shapes = ButtonDefaults.shapes(),
+                        contentPadding = ButtonDefaults.ContentPadding
                     ) {
-                        Icon(Icons.Filled.Key, contentDescription = null)
+                        Icon(Symbols.KeyFilled, contentDescription = null)
                         Spacer(Modifier.width(8.dp))
                         Text(stringResource(R.string.webserver_cert_export_with_key))
                     }
@@ -1629,7 +1810,7 @@ fun WebServerSettingsScreen(navController: NavController) {
                 }
             },
             confirmButton = {
-                TextButton(onClick = { showCertificateExport = false }) {
+                TextButton(onClick = { showCertificateExport = false }, shapes = ButtonDefaults.shapes(), contentPadding = ButtonDefaults.TextButtonContentPadding) {
                     Text(stringResource(R.string.close))
                 }
             }
@@ -1647,24 +1828,28 @@ fun WebServerSettingsScreen(navController: NavController) {
                     )
                     OutlinedButton(
                         onClick = { privateKeyPicker.launch(arrayOf("*/*")) },
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier.fillMaxWidth(),
+                        shapes = ButtonDefaults.shapes(),
+                        contentPadding = ButtonDefaults.ContentPadding
                     ) {
-                        Icon(Icons.Filled.Key, contentDescription = null)
+                        Icon(Symbols.KeyFilled, contentDescription = null)
                         Spacer(Modifier.width(8.dp))
                         Text(stringResource(R.string.privatekey))
                     }
                     OutlinedButton(
                         onClick = { fullChainPicker.launch(arrayOf("*/*")) },
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier.fillMaxWidth(),
+                        shapes = ButtonDefaults.shapes(),
+                        contentPadding = ButtonDefaults.ContentPadding
                     ) {
-                        Icon(Icons.Filled.Shield, contentDescription = null)
+                        Icon(Symbols.ShieldFilled, contentDescription = null)
                         Spacer(Modifier.width(8.dp))
                         Text(stringResource(R.string.fullchain))
                     }
                 }
             },
             confirmButton = {
-                TextButton(onClick = { showCertificateImport = false }) {
+                TextButton(onClick = { showCertificateImport = false }, shapes = ButtonDefaults.shapes(), contentPadding = ButtonDefaults.TextButtonContentPadding) {
                     Text(stringResource(R.string.close))
                 }
             }
@@ -1676,19 +1861,19 @@ fun WebServerSettingsScreen(navController: NavController) {
             title = { Text(stringResource(R.string.webserver)) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Nightscout-compatible endpoints are served directly from this phone.")
-                    Text("Base URL exposes api/v1/entries/current, api/v1/entries, and x/report paths.")
-                    Text("Use Local only for same-device loopback testing. Disable it for LAN.")
-                    Text("Enable Use SSL and the app writes its own certificate. Import one instead if you have a CA-issued certificate.")
+                    Text(stringResource(R.string.webserver_help_endpoints))
+                    Text(stringResource(R.string.webserver_help_paths))
+                    Text(stringResource(R.string.webserver_help_local))
+                    Text(stringResource(R.string.webserver_help_ssl))
                 }
             },
             confirmButton = {
-                TextButton(onClick = { showHelp = false }) {
+                TextButton(onClick = { showHelp = false }, shapes = ButtonDefaults.shapes(), contentPadding = ButtonDefaults.TextButtonContentPadding) {
                     Text(stringResource(R.string.close))
                 }
             },
             dismissButton = {
-                TextButton(onClick = { uriHandler.openUri("https://www.juggluco.nl/Juggluco/webserver.html") }) {
+                TextButton(onClick = { uriHandler.openUri("https://www.juggluco.nl/Juggluco/webserver.html") }, shapes = ButtonDefaults.shapes(), contentPadding = ButtonDefaults.TextButtonContentPadding) {
                     Text(stringResource(R.string.helpname))
                 }
             }
@@ -1716,7 +1901,7 @@ private fun InAppHelpDialog(
             }
         },
         confirmButton = {
-            TextButton(onClick = onDismiss) {
+            TextButton(onClick = onDismiss, shapes = ButtonDefaults.shapes(), contentPadding = ButtonDefaults.TextButtonContentPadding) {
                 Text(stringResource(R.string.close))
             }
         }
@@ -1752,11 +1937,11 @@ private fun formatExpiryDate(epochMs: Long): String {
     }
 }
 
-private fun formatEpoch(epochMs: Long): String {
-    if (epochMs <= 0L) return "Never"
+private fun formatEpoch(epochMs: Long, never: String): String {
+    if (epochMs <= 0L) return never
     return try {
         DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(epochMs))
     } catch (_: Throwable) {
-        "Never"
+        never
     }
 }

@@ -39,6 +39,7 @@ object OttaiCloudClient {
     private const val WATCH_PKG = "com.ottai.tag.watch"
     private const val PHONE_APP_NAME = "ottai"
     private const val PHONE_PKG = "com.ottai.tag"
+    private const val GLOBAL_PHONE_PKG = "com.ottai.seas"
     private const val TIMEOUT_MS = 30_000
     private const val TEMPORARY_UNBIND_DELAY_MS = 2_000L
     internal const val TEMPORARY_MATERIAL_UNBIND_METHOD = "PUT"
@@ -58,12 +59,17 @@ object OttaiCloudClient {
     private fun commonHeaderDeviceId(identity: ApiIdentity, value: String): String =
         identity.deviceId(value)
 
-    private fun sessionIdentity(profile: OttaiRegistry.SessionProfile): ApiIdentity =
-        if (profile == OttaiRegistry.SessionProfile.CN_PHONE) {
-            ApiIdentity(PHONE_APP_NAME, PHONE_PKG)
-        } else {
-            ApiIdentity(WATCH_APP_NAME, WATCH_PKG)
-        }
+    /**
+     * Ottai Global answers every device and bind route (validateDeviceByMacV2/V3, composite/bind,
+     * bindV3) with AppDevice_Upgrade_Version for the watch identity since November 2026, for any
+     * MAC. The phone identity "ottai" gets real answers there, through the secure route only
+     * (live, 2026-11-15). A token only works under the identity it was issued to.
+     */
+    private fun sessionIdentity(profile: OttaiRegistry.SessionProfile): ApiIdentity = when (profile) {
+        OttaiRegistry.SessionProfile.CN_PHONE -> ApiIdentity(PHONE_APP_NAME, PHONE_PKG)
+        OttaiRegistry.SessionProfile.GLOBAL_PHONE -> ApiIdentity(PHONE_APP_NAME, GLOBAL_PHONE_PKG)
+        OttaiRegistry.SessionProfile.WATCH -> ApiIdentity(WATCH_APP_NAME, WATCH_PKG)
+    }
 
     // Business codes a caller has to branch on rather than merely show. An account holds one
     // bound sensor at a time, so until the previous one is released every device call for a new
@@ -73,6 +79,9 @@ object OttaiCloudClient {
     const val BIZ_ALREADY_BINDING = "AppUser_AlreadyBinding"
     const val BIZ_OUT_OF_PRODUCE_TIME = "AppDevice_OutOfProduceTime"
     const val BIZ_UPGRADE_VERSION = "AppDevice_Upgrade_Version"
+    // A bind rejection, not proof of an available/necessary update. The 2026-11-02 Global
+    // test bound/activated on the same firmware using its full BLE revision instead.
+    const val BIZ_OTA_UPGRADE_REQUIRED = "OTA_UPGRADE_REQUIRED"
     // The server already considers the sensor finished. For [unbind] that is the state the caller
     // was asking for, so it counts as released. Not yet observed on-device.
     const val BIZ_END_USING = "AppDevice_EndUsing"
@@ -85,12 +94,30 @@ object OttaiCloudClient {
     /**
      * A non-secret cloud failure: [text] is what the UI appends, [code] is the backend's business
      * code (see the BIZ_ constants) for the callers that act on a specific one. [code] is blank
-     * for the failures we raise ourselves, before any response exists.
+     * for the failures we raise ourselves, before any response exists. [httpStatus] is 0 when no
+     * HTTP response arrived.
      */
-    data class CloudFailure(val text: String, val code: String = "") {
+    data class CloudFailure(val text: String, val code: String = "", val httpStatus: Int = 0) {
         /** The backend no longer accepts the stored session; the caller must sign in again. */
         val isTokenInvalid: Boolean get() = code.equals(BIZ_TOKEN_INVALID, ignoreCase = true)
+
+        /** The backend refused this bind with its OTA code; check the actual BLE revision. */
+        val isOtaUpgradeRequired: Boolean get() = code.equals(BIZ_OTA_UPGRADE_REQUIRED, ignoreCase = true)
+
+        /**
+         * The request never got a business answer about this sensor: no connection, a server
+         * error, or the secure channel (key exchange, envelope) refused. Retrying is the remedy;
+         * the diagnostic code means nothing to the user and stays in the log.
+         */
+        val isServerUnreachable: Boolean get() = httpStatus >= 500 ||
+            text.startsWith("network:") || text.startsWith("ota_exchange") ||
+            text.startsWith("ota_response_cipher") || text.startsWith("ota_request_response_json")
     }
+
+    /** Failure belongs to this unbind attempt even if another cloud request finishes meanwhile. */
+    data class UnbindResult(val released: Boolean, val failure: CloudFailure? = null)
+
+    internal data class CloudRequestResult(val body: JSONObject?, val failure: CloudFailure?)
 
     /** Last non-secret failure reason (HTTP + business code/message); null after a call that succeeded. */
     @Volatile
@@ -126,11 +153,13 @@ object OttaiCloudClient {
         val retainTime: Long,        // destruction value (ms) -> BLE p.E; 0 => server default
         val deviceVersion: String,
         val deviceId: Int,
+        val calibrationValueK: Double? = null,
+        val calibrationValueB: Double? = null,
     )
 
     data class DeviceValidation(
         val device: DeviceResp,
-        /** New CN firmware exposes metadata through V3, then supplies keyA only from bindV3. */
+        /** New CN firmware and every Syai sensor expose metadata through V3; keyA comes only from bindV3. */
         val requiresV3Bind: Boolean,
     )
 
@@ -173,16 +202,21 @@ object OttaiCloudClient {
         shaInfo: String,
     ): String {
         val identity = sessionIdentity(profile)
-        return md5Hex(
-            identity.appName +
-                commonHeaderDeviceId(identity, deviceId) +
+        return cgmAuthVerifyIdentitySign(identity.appName, commonHeaderDeviceId(identity, deviceId),
+            timestampMillis, mac, paramStr, shaInfo)
+    }
+
+    /** Sign the exact outgoing identity, including its already-prefixed deviceId header. */
+    private fun cgmAuthVerifyIdentitySign(appName: String, headerDeviceId: String, timestampMillis: Long,
+        mac: String, paramStr: String, shaInfo: String): String = md5Hex(
+            appName +
+                headerDeviceId +
                 mac.uppercase(Locale.ROOT) +
                 paramStr.uppercase(Locale.ROOT) +
                 shaInfo.uppercase(Locale.ROOT) +
                 timestampMillis.toString() +
                 SEED,
         )
-    }
 
     internal fun cgmAuthVerifyRequestBody(
         mac: String,
@@ -204,8 +238,58 @@ object OttaiCloudClient {
     }
 
     private fun activeProfile(ctx: Context, apiBase: String): OttaiRegistry.SessionProfile =
-        if (apiBase == OttaiConstants.API_BASE) OttaiRegistry.loadSessionProfile(ctx)
-        else OttaiRegistry.SessionProfile.WATCH
+        profileFor(apiBase, OttaiRegistry.loadSessionProfile(ctx))
+
+    /** The stored profile where the backend issues it; a Global token from before stays WATCH. */
+    internal fun profileFor(apiBase: String, stored: OttaiRegistry.SessionProfile): OttaiRegistry.SessionProfile =
+        when {
+            apiBase == OttaiConstants.API_BASE && stored != OttaiRegistry.SessionProfile.GLOBAL_PHONE -> stored
+            apiBase == OttaiConstants.API_BASE_GLOBAL && stored == OttaiRegistry.SessionProfile.GLOBAL_PHONE -> stored
+            else -> OttaiRegistry.SessionProfile.WATCH
+        }
+
+    /**
+     * Backends whose session can sign /cgmAuth/verify and bindV3. CN accepts only the current
+     * phone identity there. Syai retired validateDeviceByMacV2 and legacy composite/bind (Spring
+     * 404, 2026-10-12) and serves the same V3 routes to the watch identity it issues tokens to —
+     * a watch-signed verify got past the signature check to DEVICE_AUTH_KEY_INDEX_ERROR on a dummy
+     * challenge, where a wrong sign is User_SignatureInvalid. Ottai global gates those routes for
+     * the watch identity since November 2026; only a GLOBAL_PHONE session gets past them.
+     */
+    internal fun supportsActiveAuth(apiBase: String, profile: OttaiRegistry.SessionProfile): Boolean =
+        when (apiBase) {
+            OttaiConstants.API_BASE -> profile == OttaiRegistry.SessionProfile.CN_PHONE
+            OttaiConstants.API_BASE_GLOBAL -> profile == OttaiRegistry.SessionProfile.GLOBAL_PHONE
+            OttaiConstants.API_BASE_SYAI -> true
+            else -> false
+        }
+
+    internal fun requiresGlobalSignIn(apiBase: String, profile: OttaiRegistry.SessionProfile): Boolean =
+        apiBase == OttaiConstants.API_BASE_GLOBAL && profile != OttaiRegistry.SessionProfile.GLOBAL_PHONE
+
+    internal fun requiresGlobalSignIn(ctx: Context): Boolean =
+        OttaiRegistry.loadAccessToken(ctx).isNotBlank() && requiresGlobalSignIn(base(ctx), activeProfile(ctx, base(ctx)))
+
+    /** A signed-in session on a backend that can run the V3 Active Auth bootstrap. */
+    fun activeAuthSessionAvailable(ctx: Context): Boolean {
+        if (OttaiRegistry.loadAccessToken(ctx).isBlank()) return false
+        val apiBase = base(ctx)
+        return supportsActiveAuth(apiBase, activeProfile(ctx, apiBase))
+    }
+
+    /**
+     * Read-only V2 validation has to give way to V3 when the backend answers
+     * AppDevice_Upgrade_Version (CN, new firmware) or no longer routes V2 at all (HTTP 404, every
+     * Syai sensor since October 2026).
+     */
+    internal fun shouldValidateViaV3(
+        apiBase: String,
+        profile: OttaiRegistry.SessionProfile,
+        v2Failure: CloudFailure?,
+    ): Boolean {
+        if (v2Failure == null || !supportsActiveAuth(apiBase, profile)) return false
+        return v2Failure.code.equals(BIZ_UPGRADE_VERSION, ignoreCase = true) || v2Failure.httpStatus == 404
+    }
 
     private fun requestDeviceId(ctx: Context, profile: OttaiRegistry.SessionProfile): String =
         if (profile == OttaiRegistry.SessionProfile.CN_PHONE) {
@@ -234,7 +318,7 @@ object OttaiCloudClient {
                 if (token.isBlank()) remove("Authorization")
             }
         }
-        val identity = sessionIdentity(OttaiRegistry.SessionProfile.WATCH)
+        val identity = sessionIdentity(profile)
         val offsetSec = TimeZone.getDefault().getOffset(System.currentTimeMillis()) / 1000
         val h = mutableMapOf(
             "appName" to identity.appName,
@@ -346,18 +430,18 @@ object OttaiCloudClient {
         val profile = profileOverride ?: activeProfile(ctx, apiBase)
         val deviceId = requestDeviceId(ctx, profile)
         val sig = signForProfile(profile, deviceId, ts)
-        val resp = httpGet(
+        val result = httpGetWithResult(
             apiBase + OttaiConstants.EP_API_TOKEN,
             mapOf("signature" to sig),
             headers(ctx, ts, apiBase, authorizationOverride, profile),
         )
-        return resp?.optStringDeep("data")
+        return if (result.failure == null) result.body?.optStringDeep("data") else null
     }
 
     /** POST /user/smsCode — needs apiToken; sig over (phone, apiToken). Returns requestId. */
     fun requestSmsCode(ctx: Context, phone: String, phoneCode: String = "86"): String? {
         val profile = OttaiRegistry.SessionProfile.CN_PHONE
-        val apiToken = getApiToken(ctx, OttaiConstants.API_BASE, "", profile) ?: run { lastFailure = CloudFailure("apiToken failed"); Log.w(TAG, "apiToken failed"); return null }
+        val apiToken = getApiToken(ctx, OttaiConstants.API_BASE, "", profile) ?: run { if (lastFailure == null) lastFailure = CloudFailure("apiToken failed"); Log.w(TAG, "apiToken failed"); return null }
         val ts = now()
         val deviceId = requestDeviceId(ctx, profile)
         val ph = normalizePhone(phone)
@@ -404,11 +488,7 @@ object OttaiCloudClient {
             headers(ctx, ts, OttaiConstants.API_BASE, "", profile),
         ) ?: return null
         val data = resp.optJSONObject("data") ?: resp.optJSONObject("result") ?: return null
-        val result = LoginResult(
-            userId = data.optString("userId").orEmptyIfNull(),
-            accessToken = data.optString("accessToken").orEmptyIfNull(),
-            glucoseSecretKey = data.optString("glucoseSecretKey").orEmptyIfNull(),
-        )
+        val result = mobileLoginResult(data)
         if (result.ok) {
             OttaiRegistry.saveApiBase(ctx, OttaiConstants.API_BASE)  // this account lives on the CN backend
             OttaiRegistry.saveSessionProfile(ctx, profile)
@@ -437,6 +517,10 @@ object OttaiCloudClient {
     ): LoginResult? {
         val acct = account.trim()
         if (acct.isBlank() || password.isBlank()) { lastFailure = CloudFailure("account/password required"); return null }
+        if (base == OttaiConstants.API_BASE_GLOBAL) {
+            // A legacy watch token can sign in but cannot set up a Global sensor.
+            return globalThirdLogin(ctx, acct, password).second
+        }
         // Username + password login on a GLOBAL backend (seas.ottai.com / api.syai.com) — same
         // API + signature scheme, different host. The server keys on the account USERNAME, which
         // is a server-assigned RANDOM string (verified: NOT derived from the email), so the email
@@ -446,8 +530,9 @@ object OttaiCloudClient {
         // A login must not carry whatever token is still stored from an earlier session (a stale
         // or web-only JWT): with no override, send no Authorization header at all.
         val authorization = authorizationOverride ?: ""
-        val apiToken = getApiToken(ctx, base, authorization)
-            ?: run { lastFailure = CloudFailure("apiToken failed"); return null }
+        val profile = OttaiRegistry.SessionProfile.WATCH
+        val apiToken = getApiToken(ctx, base, authorization, profile)
+            ?: run { if (lastFailure == null) lastFailure = CloudFailure("apiToken failed"); return null }
         val ts = now()
         val deviceId = requestDeviceId(ctx, OttaiRegistry.SessionProfile.WATCH)
         val body = JSONObject().apply {
@@ -461,24 +546,109 @@ object OttaiCloudClient {
         val resp = httpPostJson(
             base + OttaiConstants.EP_ACCOUNT_LOGIN,
             body.toString(),
-            headers(ctx, ts, base, authorization),
+            headers(ctx, ts, base, authorization, profile),
         ) ?: return null
         val data = resp.optJSONObject("data") ?: resp.optJSONObject("result") ?: return null
-        val result = LoginResult(
-            userId = data.optString("userId").orEmptyIfNull(),
-            accessToken = data.optString("accessToken").orEmptyIfNull(),
-            glucoseSecretKey = data.optString("glucoseSecretKey").orEmptyIfNull(),
-        )
+        val result = mobileLoginResult(data)
         if (result.ok) {
-            OttaiRegistry.saveApiBase(ctx, base)  // subsequent validate/list/bind use this backend
-            OttaiRegistry.saveSessionProfile(ctx, OttaiRegistry.SessionProfile.WATCH)
-            OttaiRegistry.saveAccessToken(ctx, result.accessToken)
-            OttaiRegistry.saveGlucoseSecretKey(ctx, result.glucoseSecretKey)
-            OttaiRegistry.saveUserId(ctx, result.userId)
+            saveMobileSession(ctx, base, result)
             Log.i(TAG, "${if (base == OttaiConstants.API_BASE_SYAI) "Syai mobile" else "password"} login ok")
             return result
         }
         return null
+    }
+
+    private fun saveMobileSession(
+        ctx: Context,
+        base: String,
+        result: LoginResult,
+        profile: OttaiRegistry.SessionProfile = OttaiRegistry.SessionProfile.WATCH,
+    ) {
+        OttaiRegistry.saveApiBase(ctx, base)  // subsequent validate/list/bind use this backend
+        OttaiRegistry.saveSessionProfile(ctx, profile)
+        OttaiRegistry.saveAccessToken(ctx, result.accessToken)
+        OttaiRegistry.saveGlucoseSecretKey(ctx, result.glucoseSecretKey)
+        OttaiRegistry.saveUserId(ctx, result.userId)
+    }
+
+    internal enum class GlobalLoginAnswer { SIGNED_IN, REFUSED, NO_ANSWER }
+
+    /**
+     * What a Global login reply means for the next step. A business code is the server's verdict
+     * on these credentials: stop, never send the password to another route (lockout). No answer
+     * (transport, 5xx, a missing route, an empty body) lets the caller try the legacy chain.
+     */
+    internal fun globalLoginAnswer(failure: CloudFailure?, result: LoginResult?): GlobalLoginAnswer = when {
+        failure == null && result?.ok == true -> GlobalLoginAnswer.SIGNED_IN
+        failure != null && failure.code.isNotBlank() && !failure.isServerUnreachable &&
+            failure.httpStatus != 404 -> GlobalLoginAnswer.REFUSED
+        else -> GlobalLoginAnswer.NO_ANSWER
+    }
+
+    /** Global sign-in request: an email goes to thirdLoginByPassword, a username to variousLogin type 3. */
+    internal fun globalLoginRequest(
+        identifier: String,
+        encryptInfo: String,
+        apiToken: String,
+        signature: String,
+    ): Pair<String, JSONObject> {
+        val body = JSONObject().apply {
+            put("uuid", UUID.randomUUID().toString().replace("-", ""))
+            put("encryptInfo", encryptInfo)
+            put("apiToken", apiToken)
+            put("source", 5)
+            put("signature", signature)
+        }
+        if (identifier.contains('@')) return OttaiConstants.EP_THIRD_LOGIN_BY_PASSWORD to body
+        // Live 2026-11-15: type 3 + the username signs in; types 1 and 2 refuse it as a wrong
+        // password (type 2 is the email login). The server's DTO reads `type`; the app also
+        // sends the username in clear next to encryptInfo.
+        body.put("type", GLOBAL_USERNAME_LOGIN_TYPE)
+        body.put("loginType", GLOBAL_USERNAME_LOGIN_TYPE)
+        body.put("username", identifier)
+        return OttaiConstants.EP_VARIOUS_LOGIN to body
+    }
+
+    private const val GLOBAL_USERNAME_LOGIN_TYPE = 3
+
+    /**
+     * Ottai Global email sign-in as the official app 1.51 does it: mobile
+     * `/user/login/thirdLoginByPassword` on the secure route, the email plus password in the
+     * web-style AES encryptInfo, signed like every watch-profile call. One reply carries the whole
+     * mobile session (accessToken, glucoseSecretKey, userId), and device calls accept it under the
+     * watch identity (verified 2026-11-13). It replaces web login + getUser + accountLogin, whose
+     * last step now fails with 500 NET_SECURITY_SYSTEM_ERROR. thirdLoginByPassword refuses a
+     * username with User_InvalidParams (a failed login attempt), so a username goes to the app's
+     * `/user/login/variousLogin` as type 3 instead ([globalLoginRequest]).
+     */
+    private fun globalThirdLogin(ctx: Context, identifier: String, password: String): Pair<GlobalLoginAnswer, LoginResult?> {
+        val base = OttaiConstants.API_BASE_GLOBAL
+        val profile = OttaiRegistry.SessionProfile.GLOBAL_PHONE
+        val apiToken = getApiToken(ctx, base, "", profile) ?: return GlobalLoginAnswer.NO_ANSWER to null
+        val ts = now()
+        val deviceId = requestDeviceId(ctx, profile)
+        val (endpoint, body) = globalLoginRequest(
+            identifier,
+            webEncrypt(JSONObject().put("username", identifier).put("password", password).toString()),
+            apiToken,
+            signForProfile(profile, deviceId, ts, apiToken, identifier, password),
+        )
+        val reply = requestWithResult(
+            "POST",
+            base + endpoint,
+            body.toString(),
+            headers(ctx, ts, base, "", profile) + ("Content-Type" to "application/json;charset=UTF-8"),
+        )
+        val result = (reply.body?.optJSONObject("data") ?: reply.body?.optJSONObject("result"))
+            ?.let(::mobileLoginResult)
+        val answer = globalLoginAnswer(reply.failure, result)
+        if (answer == GlobalLoginAnswer.SIGNED_IN && result != null) {
+            saveMobileSession(ctx, base, result, profile)
+            Log.i(TAG, "Global login ok route=${endpoint.substringAfterLast('/')}")
+            return answer to result
+        }
+        if (reply.failure == null) lastFailure = CloudFailure("login returned no session")
+        return answer to null
     }
 
     /** POST /user/logout (best-effort) and clear all locally-stored account credentials. */
@@ -507,47 +677,92 @@ object OttaiCloudClient {
     fun validateByMac(ctx: Context, mac: String): DeviceResp? =
         validateForSetup(ctx, mac)?.device?.takeIf { it.keyA.isNotBlank() }
 
+    internal data class SensorIdLookup(val sensorId: String?, val failure: CloudFailure? = null)
+
+    /** Read-only box-serial lookup. A serial must never be used as a cloud MAC or BLE address. */
+    internal fun resolveSetupSensorId(ctx: Context, input: String): SensorIdLookup {
+        val apiBase = base(ctx)
+        return resolveSetupSensorId(input, apiBase) { path, body ->
+            requestWithResult("POST", apiBase + path, body.toString(),
+                headers(ctx, now(), apiBase) + ("Content-Type" to "application/json;charset=UTF-8"))
+        }
+    }
+
+    internal fun resolveSetupSensorId(
+        input: String,
+        apiBase: String,
+        lookup: (String, JSONObject) -> CloudRequestResult,
+    ): SensorIdLookup {
+        val code = OttaiConstants.extractSetupCode(input)
+        if (OttaiConstants.looksLikeMac(code)) return SensorIdLookup(OttaiConstants.canonicalSensorId(code))
+        if (!OttaiConstants.isBoxSerial(code)) return SensorIdLookup(null, CloudFailure("sensor_code_invalid"))
+        // CN 1.63 builder 0x8fa9dc: POST {mac, colorBoxTailSn}; response data.mac.
+        // The global 1.33 client names the corresponding route getDeviceMacOrSnInfo2.
+        val paths = if (apiBase == OttaiConstants.API_BASE) listOf(OttaiConstants.EP_MAC_OR_SN_INFO)
+            else listOf(OttaiConstants.EP_MAC_OR_SN_INFO_V2, OttaiConstants.EP_MAC_OR_SN_INFO)
+        for ((index, path) in paths.withIndex()) {
+            val result = lookup(path, JSONObject().put("mac", JSONObject.NULL).put("colorBoxTailSn", code))
+            if (result.failure != null) {
+                if (result.failure.httpStatus == 404 && index < paths.lastIndex) continue
+                return SensorIdLookup(null, result.failure)
+            }
+            val mac = result.body?.optJSONObject("data")?.optString("mac")
+            if (OttaiConstants.looksLikeMac(mac)) return SensorIdLookup(OttaiConstants.canonicalSensorId(mac))
+            return SensorIdLookup(null, CloudFailure("sensor_lookup_invalid_response"))
+        }
+        return SensorIdLookup(null, CloudFailure("sensor_lookup_failed"))
+    }
+
     /**
      * Read-only validation. Existing sensors retain the proven V2 GET flow. Current CN firmware
-     * answers V2 with AppDevice_Upgrade_Version and requires a V3 JSON POST; that response carries
-     * authoritative device metadata but deliberately no keyA.
+     * answers V2 with AppDevice_Upgrade_Version, and Syai no longer routes V2 at all; both require
+     * a V3 JSON POST ([shouldValidateViaV3]). That response carries authoritative device metadata
+     * but deliberately no keyA.
      */
-    fun validateForSetup(ctx: Context, mac: String): DeviceValidation? {
+    fun validateForSetup(ctx: Context, mac: String): DeviceValidation? =
+        validateForSetupWithResult(ctx, mac).value
+
+    internal data class DeviceLookup<T>(val value: T?, val failure: CloudFailure? = null)
+
+    internal fun validateForSetupWithResult(ctx: Context, mac: String): DeviceLookup<DeviceValidation> {
         val canonical = OttaiConstants.canonicalSensorId(mac)
-        if (canonical.isBlank()) return null
+        if (canonical.isBlank()) return DeviceLookup(null)
         val apiBase = base(ctx)
         val ts = now()
         val profile = activeProfile(ctx, apiBase)
         val deviceId = requestDeviceId(ctx, profile)
         Log.i(TAG, "validate session profile=${profile.name.lowercase(Locale.ROOT)}")
-        val resp = httpGet(
+        val v2 = httpGetWithResult(
             apiBase + OttaiConstants.EP_VALIDATE_BY_MAC,
             mapOf("mac" to canonical, "signature" to signForProfile(profile, deviceId, ts, canonical)),
             headers(ctx, ts, apiBase, profileOverride = profile),
         )
-        if (resp != null) {
-            parseDeviceResp(resp)?.let { return DeviceValidation(it, requiresV3Bind = false) }
+        v2.body?.takeIf { v2.failure == null }?.let { resp ->
+            parseDeviceResp(resp)?.takeIf { it.mac.isBlank() || OttaiConstants.canonicalSensorId(it.mac) == canonical }
+                ?.let { return DeviceLookup(DeviceValidation(it, requiresV3Bind = false)) }
         }
-        if (apiBase != OttaiConstants.API_BASE || profile != OttaiRegistry.SessionProfile.CN_PHONE ||
-            !lastFailure?.code.equals(BIZ_UPGRADE_VERSION, ignoreCase = true)
-        ) return null
+        if (!shouldValidateViaV3(apiBase, profile, v2.failure)) return DeviceLookup(null, v2.failure)
 
         val v3Ts = now()
         val body = JSONObject().apply {
             put("mac", canonical)
             put("signature", signForProfile(profile, deviceId, v3Ts, canonical))
         }
-        val v3 = httpPostJson(
+        val v3 = requestWithResult(
+            "POST",
             apiBase + OttaiConstants.EP_VALIDATE_BY_MAC_V3,
             body.toString(),
-            headers(ctx, v3Ts, apiBase, profileOverride = profile),
-        ) ?: return null
-        val device = parseDeviceResp(v3, requireKeyA = false) ?: return null
-        Log.i(TAG, "CN V3 validation ok mac=$canonical version=${device.deviceVersion}")
+            headers(ctx, v3Ts, apiBase, profileOverride = profile) + ("Content-Type" to "application/json;charset=UTF-8"),
+        )
+        if (v3.failure != null) return DeviceLookup(null, v3.failure)
+        val device = v3.body?.let { parseDeviceResp(it, requireKeyA = false) }
+            ?.takeIf { it.mac.isBlank() || OttaiConstants.canonicalSensorId(it.mac) == canonical }
+            ?: return DeviceLookup(null, CloudFailure("validation_identity"))
+        Log.i(TAG, "V3 validation ok mac=$canonical version=${device.deviceVersion}")
         // The BLE Active Auth chain binds later, on its own connection; keep the version the
         // server validated so bindV3 can repeat it exactly.
         OttaiRegistry.saveLastValidatedDeviceVersion(ctx, canonical, device.deviceVersion)
-        return DeviceValidation(device, requiresV3Bind = true)
+        return DeviceLookup(DeviceValidation(device, requiresV3Bind = true))
     }
 
     internal enum class BindContract { LEGACY, V3 }
@@ -715,13 +930,21 @@ object OttaiCloudClient {
     /** PUT /deviceBind/unBindDevice — release a cloud binding. */
     fun unbind(ctx: Context, mac: String): Boolean = unbind(ctx, mac, null)
 
+    fun unbindWithResult(ctx: Context, mac: String): UnbindResult = unbindWithResult(ctx, mac, null)
+
     private fun unbind(
         ctx: Context,
         mac: String,
         headerOverride: ((Long) -> Map<String, String>)?,
-    ): Boolean {
+    ): Boolean = unbindWithResult(ctx, mac, headerOverride).released
+
+    private fun unbindWithResult(
+        ctx: Context,
+        mac: String,
+        headerOverride: ((Long) -> Map<String, String>)?,
+    ): UnbindResult {
         val canonical = OttaiConstants.canonicalSensorId(mac)
-        if (canonical.isBlank()) return false
+        if (canonical.isBlank()) return UnbindResult(false, CloudFailure("unbind requires mac"))
         val ts = now()
         val body = JSONObject().apply {
             put("mac", canonical)
@@ -729,23 +952,31 @@ object OttaiCloudClient {
             put("unbindType", 0)
         }
         val requestHeaders = headerOverride?.invoke(ts) ?: headers(ctx, ts, base(ctx))
-        val resp = httpPutJson(base(ctx) + OttaiConstants.EP_UNBIND, body.toString(), requestHeaders) ?: return false
+        return unbindResponseResult(
+            httpPutJsonWithResult(base(ctx) + OttaiConstants.EP_UNBIND, body.toString(), requestHeaders),
+        )
+    }
+
+    internal fun unbindResponseResult(result: CloudRequestResult): UnbindResult {
+        val resp = result.body ?: return UnbindResult(false, result.failure)
         val bizCode = resp.opt("code")?.toString().orEmpty()
         // BIZ_END_USING says the server had already finished with this sensor, so the binding the
         // caller wanted released is gone either way — not a failure to report.
-        return bizCode.isBlank() || bizCode == "200" || bizCode.equals("OK", ignoreCase = true) ||
-            bizCode.equals(BIZ_END_USING, ignoreCase = true)
+        val released = result.failure == null || bizCode.equals(BIZ_END_USING, ignoreCase = true)
+        return UnbindResult(released, result.failure.takeUnless { released })
     }
 
     /** GET /deviceBind/getBindDevice — current account-bound sensor, no signature. */
-    fun getBindDevice(ctx: Context): DeviceResp? {
+    fun getBindDevice(ctx: Context): DeviceResp? = getBindDeviceWithResult(ctx).value
+
+    internal fun getBindDeviceWithResult(ctx: Context): DeviceLookup<DeviceResp> {
         val ts = now()
-        val resp = httpGet(
+        val resp = httpGetWithResult(
             base(ctx) + OttaiConstants.EP_GET_BIND_DEVICE,
             emptyMap(),
             headers(ctx, ts, base(ctx)),
-        ) ?: return null
-        return parseDeviceResp(resp)
+        )
+        return DeviceLookup(resp.body?.takeIf { resp.failure == null }?.let { parseDeviceResp(it) }, resp.failure)
     }
 
     /** One row of GET /deviceBind/list — a sensor the account has bound (now or before). */
@@ -756,9 +987,82 @@ object OttaiCloudClient {
         val deviceVersion: String,
         val bindTime: Long,
         val unbindTime: Long,
+        /** Current-binding lookup overrides historical timestamps when available. */
+        val boundToAccount: Boolean? = null,
     ) {
         /** Still bound (vs. a previously-used sensor that was unbound). */
-        val isActive: Boolean get() = unbindTime <= 0L
+        val isActive: Boolean get() = boundToAccount ?: (unbindTime <= 0L)
+    }
+
+    data class AccountDevicesResult(val devices: List<DeviceSummary>?, val failure: CloudFailure? = null)
+
+    /** Read-only account snapshot: history alone does not identify the current binding. */
+    fun accountDevices(ctx: Context): AccountDevicesResult {
+        val apiBase = base(ctx)
+        val requestHeaders = headers(ctx, now(), apiBase)
+        val history = httpGetWithResult(
+            apiBase + OttaiConstants.EP_DEVICE_LIST,
+            mapOf("pageSize" to "80", "pageNumber" to "1"),
+            requestHeaders,
+        )
+        if (history.failure?.isTokenInvalid == true) return AccountDevicesResult(null, history.failure)
+        val binding = httpGetWithResult(
+            apiBase + OttaiConstants.EP_GET_BIND_DEVICE,
+            emptyMap(),
+            requestHeaders,
+        )
+        val result = accountDevicesResult(history, binding)
+        Log.i(
+            TAG,
+            "account binding current=${result.devices?.firstOrNull { it.isActive }?.mac ?: "none"} " +
+                "rows=${result.devices?.size ?: 0} checked=${result.failure == null}",
+        )
+        if (result.failure != null) {
+            val data = binding.body?.optJSONObject("data") ?: binding.body?.optJSONObject("result")
+            val fields = data?.keys()?.asSequence()?.take(12)?.joinToString(",").orEmpty()
+            Log.w(TAG, "account binding lookup failed: ${result.failure.text} dataFields=$fields")
+        }
+        return result
+    }
+
+    internal fun accountDevicesResult(
+        history: CloudRequestResult,
+        binding: CloudRequestResult,
+    ): AccountDevicesResult {
+        history.failure?.takeIf { it.isTokenInvalid }?.let { return AccountDevicesResult(null, it) }
+        binding.failure?.let { return AccountDevicesResult(null, it) }
+        val body = binding.body ?: return AccountDevicesResult(null, CloudFailure("Empty account binding response"))
+        val data = body.optJSONObject("data") ?: body.optJSONObject("result")
+        val vo = data?.optJSONObject("cgmDeviceRespVO") ?: data
+        val mac = OttaiConstants.canonicalSensorId(vo?.optString("mac").orEmptyIfNull())
+        val historyDevices = if (history.failure == null) history.body?.let(::parseDeviceSummaries).orEmpty() else emptyList()
+        if (!OttaiConstants.looksLikeMac(mac)) {
+            // Explicit null/empty data means no binding. An unfamiliar non-empty response must
+            // not be presented as proof that a sensor is unbound.
+            val explicitlyEmpty = if (data != null) data.length() == 0 else
+                (body.has("data") && body.isNull("data")) || (body.has("result") && body.isNull("result"))
+            if (!explicitlyEmpty) {
+                return AccountDevicesResult(null, CloudFailure("Account binding response has no valid sensor MAC"))
+            }
+            if (history.failure != null) return AccountDevicesResult(null, history.failure)
+            return AccountDevicesResult(historyDevices.map { it.copy(boundToAccount = false) })
+        }
+        val previous = historyDevices.firstOrNull { OttaiConstants.canonicalSensorId(it.mac) == mac }
+        val current = DeviceSummary(
+            mac = mac,
+            serialNo = vo?.optString("serialNo").orEmptyIfNull().ifBlank { previous?.serialNo.orEmpty() },
+            deviceType = vo?.optString("deviceType").orEmptyIfNull().ifBlank { "cgm" },
+            deviceVersion = vo?.optString("deviceVersion").orEmptyIfNull().ifBlank { previous?.deviceVersion.orEmpty() },
+            bindTime = data?.optLongLoose("bindTime")?.takeIf { it > 0L }
+                ?: vo?.optLongLoose("bindTime")?.takeIf { it > 0L } ?: previous?.bindTime ?: 0L,
+            unbindTime = 0L,
+            boundToAccount = true,
+        )
+        return AccountDevicesResult(
+            listOf(current) + historyDevices
+                .filter { OttaiConstants.canonicalSensorId(it.mac) != mac }
+                .map { it.copy(boundToAccount = false) },
+        )
     }
 
     /**
@@ -773,6 +1077,10 @@ object OttaiCloudClient {
             mapOf("pageSize" to pageSize.toString(), "pageNumber" to pageNumber.toString()),
             headers(ctx, ts, base(ctx)),
         ) ?: return emptyList()
+        return parseDeviceSummaries(resp)
+    }
+
+    internal fun parseDeviceSummaries(resp: JSONObject): List<DeviceSummary> {
         val data = resp.optJSONObject("data") ?: resp.optJSONObject("result") ?: return emptyList()
         val items = data.optJSONArray("items")
             ?: data.optJSONArray("list")
@@ -823,6 +1131,8 @@ object OttaiCloudClient {
             retainTime = vo.optLongLoose("retainTime"),
             deviceVersion = vo.optString("deviceVersion").orEmptyIfNull(),
             deviceId = vo.optInt("id", 0),
+            calibrationValueK = vo.optionalFiniteDouble("calibrationValueK"),
+            calibrationValueB = vo.optionalFiniteDouble("calibrationValueB"),
         )
     }
 
@@ -852,8 +1162,129 @@ object OttaiCloudClient {
             preheatPeriodMs = resp.preheatPeriodTime,
             deviceVersion = resp.deviceVersion,
             deviceId = resp.deviceId,
+            calibrationValueK = resp.calibrationValueK,
+            calibrationValueB = resp.calibrationValueB,
         )
     }
+
+    internal data class OtaOffer(val downloadUrl: String?, val required: Boolean, val allowed: Boolean)
+
+    internal fun parseOtaOffer(json: JSONObject): OtaOffer {
+        val data = json.optJSONObject("data") ?: json.optJSONObject("result")
+            ?: throw IllegalArgumentException("ota_response")
+        require(data.has("requiredUpgrade") && data.has("allowUpgrade")) { "ota_flags" }
+        val url = data.optString("downloadUrl").takeIf { it.isNotBlank() && it != "null" }
+        return OtaOffer(url, data.getBoolean("requiredUpgrade"), data.getBoolean("allowUpgrade"))
+    }
+
+    /** A wizard's worker snapshots the issuing backend and account identity. */
+    internal class OtaClient(
+        private val apiBase: String,
+        private val accountHeaders: Map<String, String>,
+        private val openConnection: (String) -> HttpURLConnection = { target ->
+            (URL(target).openConnection() as HttpURLConnection).apply { instanceFollowRedirects = false }
+        },
+        private val userId: String = "",
+    ) {
+        constructor(ctx: Context) : this(
+            base(ctx), headers(ctx, now(), base(ctx)), userId = OttaiRegistry.loadUserId(ctx),
+        ) { require(loadOtaSession(ctx)) { "ota_session" } }
+        private var closed = false
+        private var transport: OttaiRegionalTransport? = null
+        init {
+            require(apiBase in setOf(OttaiConstants.API_BASE, OttaiConstants.API_BASE_GLOBAL, OttaiConstants.API_BASE_SYAI))
+            require(accountHeaders["Authorization"].orEmpty().isNotBlank())
+        }
+
+        private fun request(method: String, path: String, query: Map<String, String> = emptyMap(), body: String? = null,
+            timestampMillis: Long = now()): JSONObject {
+            if (closed) throw OttaiOtaCloudException("cancelled")
+            val qs = query.entries.joinToString("&") { "${enc(it.key)}=${enc(it.value)}" }
+            val url = apiBase + OttaiConstants.PREFIX + path + if (qs.isEmpty()) "" else "?$qs"
+            val route = OttaiRegionalTransport.route(url, accountHeaders) ?: throw OttaiOtaCloudException("ota_session")
+            val client = transport ?: OttaiRegionalTransport(route, accountHeaders) { verb, target, payload, requestHeaders ->
+                rawRequest(verb, target, payload, requestHeaders, TIMEOUT_MS, openConnection)
+            }.also { transport = it }
+            return client.requestChecked(method, route, body, timestampMillis)
+        }
+
+        fun judgeOta(mac: String, firmware: String): OtaOffer = parseOtaOffer(request("GET",
+            OttaiConstants.EP_OTA_JUDGE, mapOf("mac" to mac, "deviceVersion" to firmware, "deviceType" to "cgm")))
+
+        /** Fresh V3 proof for the explicit recheck; never binds or issues activation commands. */
+        fun verifySensor(mac: String, deviceParam: ByteArray, deviceSignature: ByteArray): V3AuthMaterial {
+            val id = OttaiConstants.canonicalSensorId(mac)
+            require(OttaiConstants.looksLikeMac(id) && deviceParam.size == 68 && deviceSignature.size == 32) { "cloud_auth_parameter" }
+            val appName = accountHeaders["appName"].orEmpty()
+            val headerId = accountHeaders["deviceId"].orEmpty()
+            if (appName.isBlank() || headerId.isBlank()) throw OttaiOtaCloudException("ota_session")
+            val timestamp = now()
+            val param = OttaiCrypto.bytesToHex(deviceParam).uppercase(Locale.ROOT)
+            val signature = OttaiCrypto.bytesToHex(deviceSignature).uppercase(Locale.ROOT)
+            val sign = cgmAuthVerifyIdentitySign(appName, headerId, timestamp, id, param, signature)
+            val body = cgmAuthVerifyRequestBody(id, param, signature, sign, timestamp)
+            val response = request("POST", OttaiConstants.EP_CGM_AUTH_VERIFY.removePrefix(OttaiConstants.PREFIX),
+                body = body.toString(), timestampMillis = timestamp)
+            val data = response.optJSONObject("data") ?: response.optJSONObject("result")
+                ?: throw IllegalArgumentException("cloud_auth_material")
+            return V3AuthMaterial(data.optString("auth"), data.optString("shaInfo"),
+                data.optString("kb"), data.optString("cf"))
+        }
+
+        fun reportOtaSuccess(mac: String, source: String, target: String) {
+            request("POST", OttaiConstants.EP_OTA_REPORT, body = JSONObject().apply {
+                put("mac", mac)
+                put("sourceVersion", source)
+                put("targetVersion", target)
+                put("upgradeStatus", 1)
+                put("remark", "JugglucoNG experimental; version readback verified")
+            }.toString())
+        }
+
+        /** Bind after BLE identity proof; recover a previous/lost successful bind read-only. */
+        fun bindMaterials(mac: String, firmware: String): DeviceResp {
+            if (userId.isBlank()) throw OttaiOtaCloudException("ota_session")
+            val body = bindRequestBody(mac, firmware, userId, now() / 1_000L, BindContract.V3)
+            fun matching(response: JSONObject): DeviceResp? = parseDeviceResp(response)?.takeIf {
+                OttaiConstants.canonicalSensorId(it.mac) == OttaiConstants.canonicalSensorId(mac) &&
+                    OttaiOtaProtocol.materialsVersionMatches(firmware, it.deviceVersion)
+            }
+            val failure = try {
+                return matching(request("POST", OttaiConstants.EP_BIND_V3.removePrefix(OttaiConstants.PREFIX),
+                    body = body.toString())) ?: throw IllegalArgumentException("materials_identity")
+            } catch (error: Exception) {
+                if (closed || Thread.currentThread().isInterrupted ||
+                    (error is OttaiOtaCloudException && (error.diagnostic == "cancelled" ||
+                        error.diagnostic.startsWith("ota_exchange") ||
+                        error.businessCode.equals(BIZ_TOKEN_INVALID, true)))) throw error
+                error
+            }
+            // Do not repeat a state-changing request: the server may have committed the bind
+            // before the response was lost. Never consume a different account sensor's keys.
+            try {
+                matching(request("GET", OttaiConstants.EP_GET_BIND_DEVICE.removePrefix(OttaiConstants.PREFIX)))
+                    ?.let { return it }
+            } catch (error: Exception) {
+                if (error is OttaiOtaCloudException && (error.diagnostic == "cancelled" ||
+                        error.businessCode.equals(BIZ_TOKEN_INVALID, true))) throw error
+            }
+            throw failure
+        }
+        fun close() {
+            closed = true
+            transport?.close()
+            transport = null
+        }
+    }
+
+    internal fun supportsOtaSession(apiBase: String, profile: OttaiRegistry.SessionProfile, hasToken: Boolean): Boolean =
+        hasToken && supportsActiveAuth(apiBase, profile)
+
+    internal fun loadOtaSession(ctx: Context): Boolean =
+        supportsOtaSession(base(ctx), activeProfile(ctx, base(ctx)), OttaiRegistry.loadAccessToken(ctx).isNotBlank())
+
+    private fun JSONObject.optionalFiniteDouble(key: String): Double? =
+        if (!has(key) || isNull(key)) null else optDouble(key, Double.NaN).takeIf { it.isFinite() }
 
     // ---- HTTP ----
 
@@ -927,12 +1358,13 @@ object OttaiCloudClient {
         // short pause covers a transient throttle so a single user tap doesn't fail spuriously.
         repeat(2) { attempt ->
             val ts = now()
-            val resp = httpGet(
+            val result = httpGetWithResult(
                 "$webBase/user/apiToken",
                 mapOf("signature" to webSign(webAppFor(webBase), ts.toString())),
                 webHeaders(webBase, ts),
             )
-            val tok = resp?.optStringDeep("data")
+            if (result.failure != null) return null
+            val tok = result.body?.optStringDeep("data")
             if (!tok.isNullOrBlank()) return tok
             if (attempt == 0) runCatching { Thread.sleep(900) }
         }
@@ -947,10 +1379,11 @@ object OttaiCloudClient {
      */
     private fun webPostRetry(webBase: String, path: String, buildBody: (apiToken: String, ts: Long) -> JSONObject): JSONObject? {
         repeat(5) { attempt ->
-            val apiToken = getWebApiToken(webBase) ?: run { lastFailure = CloudFailure("apiToken failed"); return null }
+            val apiToken = getWebApiToken(webBase) ?: run { if (lastFailure == null) lastFailure = CloudFailure("apiToken failed"); return null }
             val ts = now()
-            val resp = httpPostJson("$webBase$path", buildBody(apiToken, ts).toString(), webHeaders(webBase, ts)) ?: return null
-            if (!resp.optString("code").equals("User_SignatureInvalid", ignoreCase = true)) return resp
+            val result = requestWithResult("POST", "$webBase$path", buildBody(apiToken, ts).toString(),
+                webHeaders(webBase, ts) + ("Content-Type" to "application/json;charset=UTF-8"))
+            if (!result.failure?.code.equals("User_SignatureInvalid", ignoreCase = true)) return result.body
             if (attempt < 4) runCatching { Thread.sleep(500) }
         }
         return null
@@ -979,6 +1412,12 @@ object OttaiCloudClient {
                 }
             }
         } else {
+            // The official app's mobile route returns the whole session in one reply. The web
+            // route below is kept for when that one gives no answer; its accountLogin upgrade
+            // currently fails on the server, so it is a fallback only.
+            val (answer, result) = globalThirdLogin(ctx, em, password)
+            if (answer == GlobalLoginAnswer.SIGNED_IN) return result
+            if (answer == GlobalLoginAnswer.REFUSED) return null
             val encInfo = webEncrypt(JSONObject().put("username", em).put("password", password).toString())
             webPostRetry(webBase, "/user/login/thirdLoginByPassword") { apiToken, ts ->
                 JSONObject().apply {
@@ -1011,25 +1450,43 @@ object OttaiCloudClient {
      * profile lookup and a token-rejected accountLogin are retried; a wrong password is not.
      */
     private fun upgradeWebSession(ctx: Context, resp: JSONObject, password: String, webBase: String): LoginResult? {
+        val mobileBase = webBaseToMobile(webBase)
+        return upgradeWebSession(resp,
+            readProfile = { token ->
+                if (isSyai(webBase)) {
+                    // Syai binds the web JWT to the identity it was issued under (appName cgm +
+                    // browser fingerprint). The watch identity is refused with "invalid appName
+                    // or deviceId" (401, 2026-11-06, #857), so present the token's own identity
+                    // on the mobile route first and the website profile route second.
+                    firstProfileWithUserName(
+                        { mobileGetUser(mobileBase, token) },
+                        { webGetUser(webBase, token) },
+                    )
+                } else webGetUser(webBase, token)
+            },
+            login = { name, token -> passwordLogin(ctx, name, password, mobileBase, authorizationOverride = token) },
+        )
+    }
+
+    internal fun upgradeWebSession(
+        resp: JSONObject,
+        readProfile: (String) -> JSONObject?,
+        login: (String, String) -> LoginResult?,
+    ): LoginResult? {
         val webToken = (resp.optJSONObject("data") ?: resp.optJSONObject("result"))
-            ?.optString("accessToken").orEmptyIfNull()
+            ?.let(::webAccessToken).orEmpty()
         if (webToken.isBlank()) {
             // request() already captured the backend's business error, if any.
             if (lastError.isBlank()) lastFailure = CloudFailure("web login returned no session")
             return null
         }
-        val mobileBase = webBaseToMobile(webBase)
         // Syai's web profile omits both userName and glucoseSecretKey. Its mobile profile accepts
         // the web JWT and exposes the server-assigned userName; Ottai's web profile does too.
         var userName: String? = null
-        repeat(WEB_UPGRADE_ATTEMPTS) { attempt ->
-            val profile = if (isSyai(webBase)) {
-                mobileGetUser(ctx, mobileBase, webToken)
-            } else {
-                webGetUser(webBase, webToken)
-            }
+        for (attempt in 0 until WEB_UPGRADE_ATTEMPTS) {
+            val profile = readProfile(webToken)
             userName = profile?.optString("userName").orEmptyIfNull().takeIf { it.isNotBlank() }
-            if (userName != null) return@repeat
+            if (userName != null) break
             if (profile != null) {
                 lastFailure = CloudFailure("account profile has no username")
                 return null
@@ -1044,15 +1501,25 @@ object OttaiCloudClient {
         // mobile side rejects that token rather than the password, once with no Authorization at
         // all (the shape the Ottai global upgrade originally shipped with). A rejected token is
         // not a failed-login attempt, so this cannot count towards a lockout.
-        passwordLogin(ctx, name, password, mobileBase, authorizationOverride = webToken)
+        login(name, webToken)
             ?.takeIf { it.ok }?.let { return it }
         if (lastFailure?.isTokenInvalid == true) {
-            passwordLogin(ctx, name, password, mobileBase, authorizationOverride = "")
+            login(name, "")
                 ?.takeIf { it.ok }?.let { return it }
         }
         if (lastError.isBlank()) lastFailure = CloudFailure("mobile login upgrade failed")
         return null
     }
+
+    /** Syai's secure login returns data.jwtToken; older Ottai responses use data.accessToken. */
+    internal fun webAccessToken(data: JSONObject): String =
+        (data.optJSONObject("jwtToken") ?: data).optString("accessToken").orEmptyIfNull()
+
+    internal fun mobileLoginResult(data: JSONObject) = LoginResult(
+        userId = data.optString("userId").orEmptyIfNull(),
+        accessToken = webAccessToken(data),
+        glucoseSecretKey = data.optString("glucoseSecretKey").orEmptyIfNull(),
+    )
 
     private const val WEB_UPGRADE_ATTEMPTS = 3
     private const val WEB_UPGRADE_RETRY_MS = 500L
@@ -1097,6 +1564,13 @@ object OttaiCloudClient {
                 put("signature", webSign(WEB_APP, ts.toString(), requestId, em, validCode))
             }
         } ?: return null
+        // A registered account signs in like any other: the mobile route first, the legacy web
+        // session upgrade only when that route gives no answer.
+        if (resp.optString("code").equals("OK", ignoreCase = true)) {
+            val (answer, result) = globalThirdLogin(ctx, em, password)
+            if (answer == GlobalLoginAnswer.SIGNED_IN) return result
+            if (answer == GlobalLoginAnswer.REFUSED) return null
+        }
         return upgradeWebSession(ctx, resp, password, webBase)
     }
 
@@ -1145,15 +1619,40 @@ object OttaiCloudClient {
         return resp.optJSONObject("data") ?: resp.optJSONObject("result")
     }
 
-    /** Mobile GET /user/getUser using a just-issued web JWT, before it is persisted. */
-    private fun mobileGetUser(ctx: Context, mobileBase: String, accessToken: String): JSONObject? {
-        val ts = now()
+    /**
+     * Mobile GET /user/getUser using a just-issued Syai web JWT, before it is persisted. The
+     * token only validates under the identity it was issued to, see [syaiWebIdentityMobileHeaders].
+     */
+    private fun mobileGetUser(mobileBase: String, accessToken: String): JSONObject? {
         val resp = httpGet(
             mobileBase + OttaiConstants.EP_GET_USER,
             emptyMap(),
-            headers(ctx, ts, mobileBase, accessToken),
+            syaiWebIdentityMobileHeaders(now(), accessToken),
         ) ?: return null
         return resp.optJSONObject("data") ?: resp.optJSONObject("result")
+    }
+
+    /** The web client's identity (appName cgm, fingerprint as deviceId) with the raw token. */
+    internal fun syaiWebIdentityMobileHeaders(ts: Long, accessToken: String): Map<String, String> =
+        webHeaders(OttaiConstants.API_BASE_SYAI, ts) +
+            ("deviceId" to WEB_FINGERPRINT_SYAI) +
+            ("Authorization" to accessToken)
+
+    /**
+     * The first profile that names the account, so a source that answers without a username
+     * does not hide one that has it. Null when none does: [upgradeWebSession] treats any
+     * non-null profile as final, so a username-less answer (Syai's website profile omits it)
+     * must not end the lookup while its retry could still reach the mobile profile.
+     */
+    internal fun firstProfileWithUserName(vararg sources: () -> JSONObject?): JSONObject? {
+        var answeredWithoutName = false
+        for (source in sources) {
+            val profile = source() ?: continue
+            if (profile.optString("userName").orEmptyIfNull().isNotBlank()) return profile
+            answeredWithoutName = true
+        }
+        if (answeredWithoutName) lastFailure = CloudFailure("account profile has no username")
+        return null
     }
 
     internal fun webGetUserHeaders(webBase: String, ts: Long, accessToken: String): Map<String, String> =
@@ -1161,68 +1660,114 @@ object OttaiCloudClient {
             (if (isSyai(webBase)) mapOf("deviceId" to WEB_DEVICE_ID) else emptyMap()) +
             ("Authorization" to "Bearer $accessToken")
 
-    private fun httpGet(base: String, query: Map<String, String>, headers: Map<String, String>): JSONObject? {
+    private fun httpGet(base: String, query: Map<String, String>, headers: Map<String, String>): JSONObject? =
+        httpGetWithResult(base, query, headers).body
+
+    private fun httpGetWithResult(base: String, query: Map<String, String>, headers: Map<String, String>): CloudRequestResult {
         val qs = query.entries.joinToString("&") {
             "${enc(it.key)}=${enc(it.value)}"
         }
         val url = if (qs.isEmpty()) base else "$base?$qs"
-        return request("GET", url, null, headers)
+        return requestWithResult("GET", url, null, headers)
     }
 
     private fun httpPostJson(url: String, body: String, headers: Map<String, String>, timeoutMs: Int = TIMEOUT_MS): JSONObject? =
         request("POST", url, body, headers + ("Content-Type" to "application/json;charset=UTF-8"), timeoutMs)
 
-    private fun httpPutJson(url: String, body: String, headers: Map<String, String>): JSONObject? =
-        request(
+    private fun httpPutJsonWithResult(url: String, body: String, headers: Map<String, String>): CloudRequestResult =
+        requestWithResult(
             TEMPORARY_MATERIAL_UNBIND_METHOD,
             url,
             body,
             headers + ("Content-Type" to "application/json;charset=UTF-8"),
         )
 
-    private fun request(method: String, url: String, body: String?, headers: Map<String, String>, timeoutMs: Int = TIMEOUT_MS): JSONObject? {
-        var conn: HttpURLConnection? = null
+    private fun request(method: String, url: String, body: String?, headers: Map<String, String>, timeoutMs: Int = TIMEOUT_MS): JSONObject? =
+        requestWithResult(method, url, body, headers, timeoutMs).body
+
+    internal fun requestWithResult(
+        method: String,
+        url: String,
+        body: String?,
+        headers: Map<String, String>,
+        timeoutMs: Int = TIMEOUT_MS,
+        openConnection: (String) -> HttpURLConnection = { URL(it).openConnection() as HttpURLConnection },
+    ): CloudRequestResult {
+        var legacyConnection: HttpURLConnection? = null
         return try {
-            conn = (URL(url).openConnection() as HttpURLConnection).apply {
-                requestMethod = method
-                connectTimeout = TIMEOUT_MS
-                readTimeout = timeoutMs
-                headers.forEach { (k, v) -> setRequestProperty(k, v) }
-                if (body != null) {
-                    doOutput = true
-                    val bytes = body.toByteArray(Charsets.UTF_8)
-                    setRequestProperty("Content-Length", bytes.size.toString())
-                    outputStream.use { it.write(bytes) }
+            val route = OttaiRegionalTransport.route(url, headers)
+            val reply = if (route != null) {
+                val transport = OttaiRegionalTransport(route, headers) { verb, target, payload, common ->
+                    rawRequest(verb, target, payload, common, timeoutMs, openConnection)
                 }
-            }
-            val code = conn.responseCode
-            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-            val text = stream?.bufferedReader()?.use(BufferedReader::readText).orEmpty()
+                try { transport.request(method, body) } finally { transport.close() }
+            } else rawRequest(method, url, body, headers, timeoutMs,
+                { target -> openConnection(target).also { legacyConnection = it } }, disconnect = false)
+            val code = reply.status
+            val json = reply.json
             val path = url.substringBefore('?').substringAfterLast("/server")
-            val json = if (text.isBlank()) null else runCatching { JSONObject(text) }.getOrNull()
             // Capture non-secret business error (code/message) for the UI/logs.
             val bizCode = json?.opt("code")?.toString().orEmpty()
             val bizMsg = (json?.opt("message") ?: json?.opt("msg") ?: json?.opt("detailMessage"))
                 ?.toString().orEmpty().takeIf { it != "null" }.orEmpty()
             val bizOk = bizCode.isBlank() || bizCode == "200" || bizCode.equals("OK", ignoreCase = true)
-            if (code !in 200..299 || !bizOk) {
-                lastFailure = CloudFailure("http=$code biz=$bizCode ${bizMsg.take(120)}".trim(), bizCode)
-                Log.w(TAG, "$path -> $lastError")
+            val failure = if (code !in 200..299 || !bizOk) {
+                CloudFailure("http=$code biz=$bizCode ${bizMsg.take(120)}".trim(), bizCode, code)
+            } else null
+            // Keep the legacy diagnostic for older callers, but return this request's own value.
+            lastFailure = failure
+            if (failure != null) {
+                Log.w(TAG, "$path -> ${failure.text}")
             } else {
-                lastFailure = null
                 // Without this a successful cloud phase is invisible and reconstructable only from
                 // the absence of warnings. Path and status ONLY: the body carries keyA and the
                 // account glucoseSecretKey.
                 Log.i(TAG, "$path -> http=$code")
             }
-            json
+            CloudRequestResult(if (route != null && failure != null) null else json, failure)
+        } catch (error: OttaiOtaCloudException) {
+            val failure = CloudFailure(error.diagnostic, error.businessCode, error.httpStatus)
+            lastFailure = failure
+            Log.w(TAG, "secure request failed: ${error.diagnostic}")
+            CloudRequestResult(null, failure)
         } catch (t: Throwable) {
-            lastFailure = CloudFailure("network: ${t.message}")
+            val failure = CloudFailure("network: ${t.message}")
+            lastFailure = failure
             Log.w(TAG, "request failed ${url.substringBefore('?')}: ${t.message}")
-            null
+            CloudRequestResult(null, failure)
         } finally {
-            conn?.disconnect()
+            // Publish this request's result before cleanup can complete another request.
+            legacyConnection?.disconnect()
         }
+    }
+
+    private fun rawRequest(
+        method: String,
+        url: String,
+        body: String?,
+        headers: Map<String, String>,
+        timeoutMs: Int,
+        openConnection: (String) -> HttpURLConnection,
+        disconnect: Boolean = true,
+    ): OttaiNetSecurity.Reply {
+        val conn = openConnection(url)
+        return try {
+            conn.requestMethod = method
+            conn.instanceFollowRedirects = false
+            conn.connectTimeout = TIMEOUT_MS
+            conn.readTimeout = timeoutMs
+            headers.forEach { (k, v) -> conn.setRequestProperty(k, v) }
+            if (body != null) {
+                conn.doOutput = true
+                val bytes = body.toByteArray(Charsets.UTF_8)
+                conn.setRequestProperty("Content-Length", bytes.size.toString())
+                conn.outputStream.use { it.write(bytes) }
+            }
+            val code = conn.responseCode
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val text = stream?.bufferedReader()?.use(BufferedReader::readText).orEmpty()
+            OttaiNetSecurity.Reply(code, if (text.isBlank()) null else runCatching { JSONObject(text) }.getOrNull())
+        } finally { if (disconnect) conn.disconnect() }
     }
 
     private fun enc(s: String): String = URLEncoder.encode(s, "UTF-8")

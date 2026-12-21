@@ -1,5 +1,6 @@
 package tk.glucodata.ui
 
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.expandVertically
@@ -18,10 +19,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ShowChart
-import androidx.compose.material.icons.filled.ExpandMore
-import androidx.compose.material.icons.filled.TrackChanges
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -29,6 +26,7 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -42,29 +40,34 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import java.util.Locale
 import kotlin.math.roundToInt
 import tk.glucodata.GlucoseRangeColors.Band
 import tk.glucodata.R
+import tk.glucodata.ui.components.SliderHeader
+import tk.glucodata.ui.components.SliderHeaderGap
+import tk.glucodata.ui.components.SliderHeaderStyle
 import tk.glucodata.ui.components.CardPosition
 import tk.glucodata.ui.components.ExpandableSettingsCard
 import tk.glucodata.ui.components.cardShape
+import tk.glucodata.ui.components.SettingsSearchReveal
+import tk.glucodata.ui.components.settingsSearchAnchor
 import tk.glucodata.ui.util.GlucoseFormatter
 import tk.glucodata.ui.viewmodel.DashboardViewModel
+import tk.glucodata.ui.symbols.Symbols
 
 @Composable
 fun GlucoseRangeDisplaySettings(viewModel: DashboardViewModel) {
-    val unit by viewModel.unit.collectAsState()
+    val unit by viewModel.unit.collectAsStateWithLifecycle()
     val isMmol = GlucoseFormatter.isMmol(unit)
-    val chartLowValue by viewModel.graphLow.collectAsState()
-    val chartHighValue by viewModel.graphHigh.collectAsState()
-    val targetLowValue by viewModel.targetLow.collectAsState()
-    val targetHighValue by viewModel.targetHigh.collectAsState()
-    val veryLowValue by viewModel.veryLowThreshold.collectAsState()
-    val veryHighValue by viewModel.veryHighThreshold.collectAsState()
+    val chartLowValue by viewModel.graphLow.collectAsStateWithLifecycle()
+    val chartHighValue by viewModel.graphHigh.collectAsStateWithLifecycle()
+    val targetLowValue by viewModel.targetLow.collectAsStateWithLifecycle()
+    val targetHighValue by viewModel.targetHigh.collectAsStateWithLifecycle()
+    val veryLowValue by viewModel.veryLowThreshold.collectAsStateWithLifecycle()
+    val veryHighValue by viewModel.veryHighThreshold.collectAsStateWithLifecycle()
 
     val valueStep = if (isMmol) 0.1f else 1f
     val targetLowBounds = if (isMmol) 2.0f..8.0f else 40f..140f
@@ -113,6 +116,10 @@ fun GlucoseRangeDisplaySettings(viewModel: DashboardViewModel) {
     }
     var chartExpanded by rememberSaveable { mutableStateOf(false) }
     var glucoseExpanded by rememberSaveable { mutableStateOf(false) }
+    // A search for Target range opens this card; the controls then mark themselves.
+    LaunchedEffect(Unit) {
+        if (SettingsSearchReveal.isPending(SettingsSearchAnchors.TARGET_RANGE)) glucoseExpanded = true
+    }
 
     val targetSummary = formatRangeSummary(targetLowSlider, targetHighSlider, isMmol)
     val chartSummary = formatRangeSummary(chartLowSlider, chartHighSlider, isMmol)
@@ -130,7 +137,7 @@ fun GlucoseRangeDisplaySettings(viewModel: DashboardViewModel) {
         ExpandableSettingsCard(
             title = stringResource(R.string.chart_limits_title),
             summary = chartSummary,
-            icon = Icons.AutoMirrored.Filled.ShowChart,
+            icon = Symbols.ShowChartFilled,
             expanded = chartExpanded,
             onExpandedChange = { chartExpanded = it },
             position = CardPosition.TOP
@@ -164,7 +171,7 @@ fun GlucoseRangeDisplaySettings(viewModel: DashboardViewModel) {
         ExpandableSettingsCard(
             title = stringResource(R.string.glucose_range_title),
             summary = glucoseSummary,
-            icon = Icons.Default.TrackChanges,
+            icon = Symbols.TrackChangesFilled,
             expanded = glucoseExpanded,
             onExpandedChange = { glucoseExpanded = it },
             position = CardPosition.BOTTOM
@@ -188,37 +195,45 @@ fun GlucoseRangeDisplaySettings(viewModel: DashboardViewModel) {
                     viewModel.setVeryLowHighThresholds(veryLowSlider, veryHighSlider)
                 }
             )
-            GlucoseThresholdSliderRow(
-                label = stringResource(R.string.high_label),
-                value = targetHighSlider,
-                bounds = targetHighBounds,
-                isMmol = isMmol,
-                colorBand = Band.HIGH,
-                onValueChange = { candidate ->
-                    targetHighSlider = clampUpperRangeValue(
-                        candidate, targetLowSlider, targetHighBounds, valueStep, isMmol
-                    )
-                },
-                onValueChangeFinished = {
-                    viewModel.setTargetRange(targetLowSlider, targetHighSlider)
-                }
-            )
-            TargetRangeColorRow()
-            GlucoseThresholdSliderRow(
-                label = stringResource(R.string.low_label),
-                value = targetLowSlider,
-                bounds = targetLowBounds,
-                isMmol = isMmol,
-                colorBand = Band.LOW,
-                onValueChange = { candidate ->
-                    targetLowSlider = clampLowerRangeValue(
-                        candidate, targetHighSlider, targetLowBounds, valueStep, isMmol
-                    )
-                },
-                onValueChangeFinished = {
-                    viewModel.setTargetRange(targetLowSlider, targetHighSlider)
-                }
-            )
+            // The target range: its two limits and its colours. A search for it lands here.
+            Column(
+                verticalArrangement = Arrangement.spacedBy(16.dp),
+                modifier = Modifier.settingsSearchAnchor(
+                    SettingsSearchAnchors.TARGET_RANGE, RoundedCornerShape(12.dp), outset = 8.dp
+                )
+            ) {
+                GlucoseThresholdSliderRow(
+                    label = stringResource(R.string.high_label),
+                    value = targetHighSlider,
+                    bounds = targetHighBounds,
+                    isMmol = isMmol,
+                    colorBand = Band.HIGH,
+                    onValueChange = { candidate ->
+                        targetHighSlider = clampUpperRangeValue(
+                            candidate, targetLowSlider, targetHighBounds, valueStep, isMmol
+                        )
+                    },
+                    onValueChangeFinished = {
+                        viewModel.setTargetRange(targetLowSlider, targetHighSlider)
+                    }
+                )
+                TargetRangeColorRow()
+                GlucoseThresholdSliderRow(
+                    label = stringResource(R.string.low_label),
+                    value = targetLowSlider,
+                    bounds = targetLowBounds,
+                    isMmol = isMmol,
+                    colorBand = Band.LOW,
+                    onValueChange = { candidate ->
+                        targetLowSlider = clampLowerRangeValue(
+                            candidate, targetHighSlider, targetLowBounds, valueStep, isMmol
+                        )
+                    },
+                    onValueChangeFinished = {
+                        viewModel.setTargetRange(targetLowSlider, targetHighSlider)
+                    }
+                )
+            }
             GlucoseThresholdSliderRow(
                 label = stringResource(R.string.very_low_label),
                 value = veryLowSlider,
@@ -307,23 +322,13 @@ private fun GlucoseRangeSliderRow(
     Row(verticalAlignment = Alignment.CenterVertically) {
         Column(
             modifier = Modifier.weight(1f),
-            verticalArrangement = Arrangement.spacedBy(4.dp)
+            verticalArrangement = Arrangement.spacedBy(SliderHeaderGap)
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    text = label,
-                    style = MaterialTheme.typography.titleMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.weight(1f)
-                )
-                Text(
-                    text = formatRangeValue(value, isMmol),
-                    style = MaterialTheme.typography.titleLarge.copy(
-                        fontFeatureSettings = "tnum"
-                    ),
-                    fontWeight = FontWeight.SemiBold
-                )
-            }
+            SliderHeader(
+                label = label,
+                value = formatRangeValue(value, isMmol),
+                style = SliderHeaderStyle.Glucose
+            )
             Slider(
                 value = value,
                 onValueChange = onValueChange,

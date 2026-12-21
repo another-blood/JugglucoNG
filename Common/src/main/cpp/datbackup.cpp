@@ -318,7 +318,7 @@ bool bindCloneRecoveryHostByAllIndex(int allindex,
   if (host.deactivated || host.wearos || !host.ICE || host.receivedatafrom() ||
       !host.haspass() || sendindex < 0 ||
       sendindex >= backup->getupdatedata()->sendnr ||
-      sendindex >= static_cast<int>(backup->con_vars.size())) {
+      sendindex >= static_cast<int>(backup->senderslots())) {
     return false;
   }
   updateone &sender = backup->getupdatedata()->tosend[sendindex];
@@ -482,13 +482,10 @@ std::string recoveryBytesToString(const std::vector<uint8_t> &bytes) {
 }
 
 void wakeCloneRecoverySender(int sendindex) {
-  if (!backup || sendindex < 0 ||
-      sendindex >= static_cast<int>(backup->con_vars.size())) {
+  if (!backup) {
     return;
   }
-  if (Backup::condvar_t *condition = backup->con_vars[sendindex]) {
-    condition->wakebackup(Backup::wakerecovery);
-  }
+  backup->wakesender(sendindex, Backup::wakerecovery);
 }
 
 bool wakeCloneRecoverySenderForLabel(std::string_view iceLabel) {
@@ -1320,12 +1317,15 @@ void       makeWakeThread(int allindex,passhost_t *hostptr) {
     std::thread wake(sendup,hostptr);
     wake.detach();
 }
-void updatedata::wakesender(uintptr_t kind) {
+void updatedata::wakesender(uintptr_t kind,bool sourcesOnly) {
     LOGAR("wakesender");
     for(int i=0;i<hostnr;i++) {
         passhost_t &host=allhosts[i];
         if(host.deactivated) {
             LOGGER("%d deactivated\n", i);
+            }
+        else if(sourcesOnly&&!host.receivedatafrom()) {
+            LOGGER("%d not a source\n", i);
             }
         else {
         if(
@@ -1351,9 +1351,8 @@ void updatedata::wakesender(uintptr_t kind) {
                     }
                     }
                 else {
-                    if(host.index>=0&&backup->con_vars[host.index])  {
+                    if(backup->wakesender(host.index,wakesend))  {
                         LOGGER("con_vars[%d]->wakebackup\n",host.index);
-                          backup->con_vars[host.index]->wakebackup(wakesend);
                           }
                           
                     }
@@ -1393,9 +1392,8 @@ void updatedata::wakestreamsender() {
                 makeWakeThread(i,&host);
                 }
             else {
-                if(host.index>=0&&backup->con_vars[host.index]) {
+                if(backup->wakesender(host.index,wakestreamsend)) {
                     LOGGER("host.index=%d\n",host.index);
-                      backup->con_vars[host.index]->wakebackup(wakestreamsend);
                       }
                       
                 }
@@ -1416,7 +1414,7 @@ void TCPConnect::passivesender(passhost_t *pass,int &recsock,int oldrecsock)  {
     int h=pass->index;
     updateone &host=backup->getupdatedata()->tosend[h];
     LOGAR("passivesender got host");
-    if(h>=0&&backup->con_vars[h]) {
+    if(backup->hassender(h)) {
         const bool haspas= pass->haspass();
         if(haspas) {
             LOGAR("passivesender  haspas true");
@@ -1435,7 +1433,7 @@ void TCPConnect::passivesender(passhost_t *pass,int &recsock,int oldrecsock)  {
         setSenderTimeouts();
 //        host.setsock(sock); 
         LOGGER("wakebackup con_vars[%d]\n",h);
-         backup->con_vars[h]->wakebackup(wakeall);
+         backup->wakesender(h,wakeall);
          }
      else {
          LOGGER("passivesender h>=0&&backup->con_vars[h] failed h=%d\n",h);
@@ -1496,8 +1494,12 @@ int getgetsendnr() {
        return backup->getupdatedata()->sendnr;
     return 0;
     }
+// The web servers call this on every request, to have the phones this one
+// mirrors from send what they have. A host this phone only sends to has
+// nothing to send back; waking it reconnected that Clone link (handshake and
+// full resend) once per request, about every minute with a watch polling.
 void wakesender() {
-     backup->getupdatedata()->wakesender();    
+     backup->getupdatedata()->wakesender(8 /*wakeall*/,true);
      }
 #include "mirrorerror.h"
 char mirrorerrors[maxallhosts][maxmirrortext];

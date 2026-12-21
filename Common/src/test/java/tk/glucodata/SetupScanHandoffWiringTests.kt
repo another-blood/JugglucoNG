@@ -69,9 +69,21 @@ class SetupScanHandoffWiringTests {
         assertTrue(connect >= 0 && stop > connect && add > stop)
         val scanEffect = section(
             wizard,
-            "DisposableEffect(scanPermissionGranted, bluetoothEnabled, scanRetryKey, restartKey)",
-            "LaunchedEffect(scanPermissionGranted",
+            "DisposableEffect(scanPermissionGranted, bluetoothEnabled, scanRetryKey, restartKey, scanPaused)",
+            "val knownAddresses = remember(",
         )
+        // Inline preparation holds the radio even when an NFC/retry key changes.
+        val pause = scanEffect.indexOf("if (scanPaused || !scanPermissionGranted || !bluetoothEnabled) {")
+        val stopPaused = scanEffect.indexOf("scanner.stopScan()", pause)
+        val returnPaused = scanEffect.indexOf("return@DisposableEffect onDispose { scanner.stopScan() }", stopPaused)
+        val start = scanEffect.indexOf("scanner.startScan(")
+        assertTrue(pause >= 0 && stopPaused > pause && returnPaused > stopPaused && start > returnPaused)
+        assertTrue(wizard.contains("val discoveryPaused = showFirmware || preparingSensor || firmwareSession != null"))
+        assertTrue(wizard.contains("scanPaused = discoveryPaused"))
+        assertTrue(wizard.contains(
+            "LaunchedEffect(step, nfcWakeListening, nfcScanRestartKey, discoveryPaused) { " +
+                "if (!nfcWakeListening || discoveryPaused) { OttaiNfc.disarmSetup()",
+        ))
         // Connect arms the managed scan before the panel leaves. Only leaving hands the radio back.
         assertFalse(scanEffect.substring(scanEffect.lastIndexOf("onDispose {")).contains("scanStarter"))
         assertTrue(wizard.contains(
@@ -80,6 +92,24 @@ class SetupScanHandoffWiringTests {
                 "if (SensorBluetooth.gattcallbacks.isNotEmpty() && !SensorBluetooth.scanActiveOrPending()) { " +
                 "SensorBluetooth.blueone?.scanStarter(0L) } } }",
         ))
+    }
+
+    @Test
+    fun ottaiConnectPreparesInlineAndYieldsTheFirmwareLinkFirst() {
+        val wizard = read("Common/src/mobile/java/tk/glucodata/ui/setup/OttaiSetupWizard.kt")
+        val connect = section(wizard, "fun startConnect(", "val selectCode:")
+        assertTrue(connect.contains("awaitOttaiPreparation(context, canonical, setupAddress)"))
+        val pending = section(connect, "if (OttaiFirmwareSession.hasPendingTransfer(context, canonical))", "val hasLocalKeys")
+        assertTrue(pending.contains("fullModeGuard { openFirmware(setupAddress.orEmpty()) }"))
+        assertTrue(pending.endsWith("return } "))
+        assertFalse(connect.substring(connect.indexOf("val hasLocalKeys")).contains("openFirmware("))
+        assertFalse(connect.contains("AlertDialog("))
+        assertFalse(wizard.contains("OttaiSetupStep.FIRMWARE"))
+        assertTrue(wizard.contains("if (showFirmware) OttaiFirmwareDialog("))
+        val released = connect.indexOf("firmware?.closeAndAwaitRelease()")
+        val normalPreparation = connect.indexOf("awaitOttaiPreparation(")
+        assertTrue(released >= 0 && normalPreparation > released)
+        assertTrue(wizard.contains("invokeOnCancellation { session.dispose() }"))
     }
 
     @Test

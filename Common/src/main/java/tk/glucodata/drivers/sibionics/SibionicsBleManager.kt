@@ -362,12 +362,24 @@ class SibionicsBleManager(
     override var viewMode: Int
         get() = viewModeValue
         set(value) {
-            val normalized = ManagedSensorViewModeStore.sanitize(value)
-            viewModeValue = normalized
-            ManagedSensorViewModeStore.write(Applic.app, SerialNumber, normalized)
+            synchronized(mirrorLock) {
+                val normalized = ManagedSensorViewModeStore.sanitize(value)
+                viewModeValue = normalized
+                ManagedSensorViewModeStore.write(Applic.app, SerialNumber, normalized)
+                syncNativeViewMode()
+            }
         }
 
+    private fun syncNativeViewMode() {
+        runCatching { Natives.setSensorViewMode(SerialNumber, viewModeValue) }
+            .onFailure { Log.stack(SibionicsConstants.TAG, "syncNativeViewMode", it) }
+    }
+
     fun restoreFromPersistence(context: Context) {
+        synchronized(mirrorLock) {
+            viewModeValue = ManagedSensorViewModeStore.read(context, SerialNumber, viewModeValue)
+            syncNativeViewMode()
+        }
         sampleJournal = SibionicsSampleJournal(sampleJournalFile(context, SerialNumber))
         if (SibionicsRegistry.probeChanged(context, SerialNumber)) {
             sampleJournal?.archiveBeforeRestart()
@@ -2469,9 +2481,12 @@ class SibionicsBleManager(
                 else -> 1L
             }.coerceAtLeast(1L)
             Natives.ensureSensorShell(name, startSec)
+            syncNativeViewMode()
             Natives.setSensorManagedFamily(name, ManagedSensorUiFamily.SIBIONICS.nativeCode)
             if (!Natives.hasSensorStreamCapacity(name, NATIVE_STREAM_CAPACITY_MINUTES)) {
-                Log.e(SibionicsConstants.TAG, "native stream capacity unavailable for $name")
+                Log.e(SibionicsConstants.TAG,
+                    "native stream capacity unavailable for $name: required=$NATIVE_STREAM_CAPACITY_MINUTES " +
+                        "start=$startSec samples=${validReadings.size}")
                 return@runCatching false
             }
             // One JNI call for the whole batch. Called per reading, the native
@@ -2492,13 +2507,19 @@ class SibionicsBleManager(
                     .takeIf { temp -> temp.isFinite() && temp > -20f && temp < 80f }
                     ?: 0f
             }
-            Natives.addGlucoseStreamBatchWithRawTemp(
+            val stored = Natives.addGlucoseStreamBatchWithRawTemp(
                 timestamps,
                 values,
                 raws,
                 temperatures,
                 name,
-            ) > 0
+            )
+            if (stored < validReadings.size) {
+                Log.e(SibionicsConstants.TAG,
+                    "native mirror incomplete for $name: stored=$stored/${validReadings.size} " +
+                        "start=$startSec first=${timestamps.first()} last=${timestamps.last()}")
+            }
+            stored > 0
         }.onFailure {
             Log.stack(SibionicsConstants.TAG, "mirrorReadingIntoNative", it)
         }.getOrDefault(false)
@@ -2557,12 +2578,16 @@ class SibionicsBleManager(
         markLocalReadingAccepted(reading.sampleMs)
         HistorySyncAccess.storeCgmReadings(SerialNumber, listOf(reading.envelope().copy(
             rate = latestRateMgdlPerMin.takeIf { it.isFinite() })), blocking = false)
-        val displayValue = toDisplay(reading.glucoseMgdl)
+        // Stock lanes: software calibration is applied once, downstream, as for history.
+        val displayReading = tk.glucodata.LiveReadingLanes.stock(
+            toDisplay(reading.glucoseMgdl),
+            reading.rawMgdl.takeIf { it.isFinite() && it > 0f }?.let(::toDisplay) ?: Float.NaN,
+        )
         val displayRate = if (Applic.unit == 1) latestRateMgdlPerMin / SibionicsConstants.MGDL_PER_MMOLL else latestRateMgdlPerMin
         markLocalReadingAccepted(reading.sampleMs)
         SuperGattCallback.processExternalCurrentReading(
             SerialNumber,
-            displayValue,
+            displayReading,
             displayRate.takeIf { it.isFinite() } ?: 0f,
             reading.sampleMs,
             SibionicsConstants.SENSOR_GEN,
@@ -3086,7 +3111,7 @@ class SibionicsBleManager(
             isVendorConnected = mBluetoothGatt != null && phase == Phase.STREAMING,
             sensorRemainingHours = remainingHours(),
             sensorAgeHours = ageHours(),
-            batteryPercent = lastBatteryPercent,
+            batteryPercent = if (variant == SibionicsConstants.Variant.SIBIONICS2) lastBatteryPercent else -1,
             vendorModel = variant.displayLabel,
 //            vendorFirmware = SibionicsConstants.initialProtocolMode(variant, protocolMode).name,
         )

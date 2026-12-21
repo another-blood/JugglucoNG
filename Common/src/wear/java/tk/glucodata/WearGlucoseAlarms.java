@@ -50,7 +50,7 @@ public    void handlealarm() {
         final long tryagain = nu + Notify.glucosetimeout;
         long nexttime=tryagain;
 
-        if(hasalarmloss())  {
+        if(hasalarmloss() && !SensorIdentity.mainSensorWasRemoved())  {
             final long afterwait = waitmmsec() + wastime;
             if(afterwait > nu) {
                 if(doLog) {Log.i(LOG_ID, "handlealarm notify");};
@@ -61,8 +61,8 @@ public    void handlealarm() {
                     long lasttime=Natives.lastglucosetime( );
                     if(lasttime!=0L)
                         wastime=lasttime;
-                    Notify.onenot.lossalarm(wastime);
-                    saidloss = true;
+                    // A suppressed outage remains pending for the next scheduled check.
+                    saidloss = Notify.onenot.lossalarm(wastime);
                     }
                else {
                     if(doLog) {Log.i(LOG_ID, "handlealarm saidloss==true");};
@@ -70,7 +70,6 @@ public    void handlealarm() {
                }
             }
         LossOfSensorAlarm.setalarm(Applic.app, nexttime);
-        MessageSender.sendwakestream();
         Natives.wakestreamsender();
         WearSync2.requestSync();
     }

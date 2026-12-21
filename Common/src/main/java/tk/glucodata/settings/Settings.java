@@ -125,12 +125,14 @@ import tk.glucodata.R;
 import tk.glucodata.SetColorsScreenAccess;
 import tk.glucodata.Specific;
 import tk.glucodata.SuperGattCallback;
+import tk.glucodata.VoiceReadings;
+import tk.glucodata.XdripFollowerSend;
 
 import java.text.DecimalFormat;
 import java.util.Locale;
 
 public class Settings  {
-private final static boolean SPANISH=false;
+private final static boolean SPANISH=true;
 private final static String LOG_ID="Settings";
 MainActivity activity;
 
@@ -881,6 +883,7 @@ new View[]{isvalue},new View[]{ringisvalue},new View[]{usealarm},new View[]{adva
                MainActivity.poponback();
                Natives.setProfile(position);
                SuperGattCallback.initAlarmTalk();
+               VoiceReadings.changed();
                alarmsettings(context,parview);
                }
             }
@@ -910,7 +913,7 @@ final private static String  codestr=String.valueOf(BuildConfig.VERSION_CODE);
 //static private final List<String> supportedlanguages= Arrays.asList("Language","be","de","en","fr","it","nl","pl","pt","sv","uk","zh");
 //  static private final List<String> supportedlanguages= Arrays.asList("Language","be","de","en","fr","it","nl","pl","pt","sv","uk");
 //static private final List<String> supportedlanguages= Arrays.asList("Language","be","de","en","fr","it","nl","pl","pt");
-static private final List<String> supportedlanguages= SPANISH?Arrays.asList("Language","be","de","en","es","fr","it","nl","pl","pt","ru","so","sv","tr","uk","zh"):Arrays.asList("Language","be","de","en","fr","it","nl","pl","pt","ru","so","sv","tr","uk","zh");
+static private final List<String> supportedlanguages= SPANISH?Arrays.asList("Language","be","de","en","es","fr","hu","it","nl","pl","pt","ru","so","sv","tr","uk","zh"):Arrays.asList("Language","be","de","en","fr","hu","it","nl","pl","pt","ru","so","sv","tr","uk","zh");
 
 //static private final List<String> supportedlanguages= IWRU?Arrays.asList("Language","be","de","en","es","fr","it","iw","nl","pl","pt","ru","sv","uk"):Arrays.asList("Language","be","de","en","es","fr","it","nl","pl","pt","sv","uk");
 static public Spinner getGenSpin(Activity context) {
@@ -1530,6 +1533,11 @@ static private void exchanges(MainActivity context, View parent) {
         var uploader = getbutton(context, R.string.uploader);
         uploader.setOnClickListener(v -> tk.glucodata.NightPost.config(context, thelayout[0]));
         final CheckBox librelinkbroadcast = new CheckBox(context);
+        final CheckBox xdripFollower = new CheckBox(context);
+        xdripFollower.setText(R.string.xdrip_follower_title);
+        xdripFollower.setChecked(XdripFollowerSend.isEnabled(context));
+        xdripFollower.setOnCheckedChangeListener((buttonView, isChecked) ->
+                XdripFollowerSend.setEnabled(context, isChecked));
         final CheckBox libreview = new CheckBox(context);
         final var healthconnect = (isWearable || Build.VERSION.SDK_INT < 28) ? null : getcheckbox(context, "Health Connect", Natives.gethealthConnect());
         final boolean wasxdrip = Natives.getuselibreview();
@@ -1596,7 +1604,7 @@ static private void exchanges(MainActivity context, View parent) {
         lay = new Layout(context, (l, w, h) -> {
             int[] ret = {w, h};
             return ret;
-        }, new View[]{librelinkbroadcast, xdripbroadcast}, new View[]{jugglucobroadcast}, new View[]{webserver, uploader, libreview}, (Build.VERSION.SDK_INT >= 28) ? new View[]{healthconnect,exportview,mirrorview} :new View[]{exportview,mirrorview},
+        }, new View[]{librelinkbroadcast, xdripbroadcast}, new View[]{xdripFollower, jugglucobroadcast}, new View[]{webserver, uploader, libreview}, (Build.VERSION.SDK_INT >= 28) ? new View[]{healthconnect,exportview,mirrorview} :new View[]{exportview,mirrorview},
                 new View[]{help,meters, ok});
 
     final   int pad=(int)(tk.glucodata.GlucoseCurve.metrics.density*10.0);

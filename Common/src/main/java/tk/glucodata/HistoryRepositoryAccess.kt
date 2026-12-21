@@ -165,6 +165,10 @@ object HistoryRepositoryAccess {
             .getOrNull() ?: tk.glucodata.chart.MainSensorOwnership.NONE
 
     @JvmStatic
+    fun getDriverHistory(serial: String): List<GlucosePoint>? =
+        runCatching { bridge?.getDriverHistory(serial) }.getOrNull()
+
+    @JvmStatic
     fun getHistoryForSensor(
         sensorSerial: String?,
         startTimeMs: Long,

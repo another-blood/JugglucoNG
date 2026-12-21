@@ -44,7 +44,14 @@ class HealthInsightsActivity : ComponentActivity() {
     }
     override fun onDestroy() { healthPermissionResult?.cancel(); super.onDestroy() }
 
-    override fun onCreate(savedInstanceState: Bundle?) { super.onCreate(savedInstanceState); setContent { JugglucoTheme { Insights(this) } } }
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContent {
+            val restricted by tk.glucodata.RestrictedMode.state.collectAsState()
+            if (restricted.locked) LaunchedEffect(Unit) { finish() }
+            else JugglucoTheme { Insights(this) }
+        }
+    }
 }
 
 @Composable

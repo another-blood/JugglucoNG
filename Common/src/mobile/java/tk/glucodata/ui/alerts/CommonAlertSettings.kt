@@ -9,9 +9,6 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.VolumeUp
-import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.animation.core.animateFloatAsState
@@ -19,7 +16,6 @@ import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import tk.glucodata.R
 import tk.glucodata.alerts.AlertConfig
@@ -31,15 +27,15 @@ import tk.glucodata.alerts.HapticProfile
 import tk.glucodata.alerts.maxSoundDelaySecondsFor
 import tk.glucodata.ui.components.StyledSwitch
 import tk.glucodata.ui.util.ConnectedButtonGroup
+import tk.glucodata.ui.symbols.Symbols
 
 /**
  * The body every alert shares: master, standard and custom.
  *
  * What most people set sits first and needs no label to be read - the three
- * feedback toggles, the intensity under them, the notification/alarm choice,
- * the duration, the sound. Everything a typical user never touches is under
- * one collapsed "Advanced" row: silent-mode override, delayed sound, active
- * hours, retries, the default snooze, and whatever the alert adds through
+ * feedback toggles and the sound choice. Overall intensity, sound volume,
+ * notification/alarm choice and duration sit under one collapsed "Advanced" row,
+ * alongside delayed sound, retries, the default snooze, and whatever the alert adds through
  * [advancedContent].
  */
 @Composable
@@ -80,15 +76,16 @@ fun CommonAlertSettings(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = sectionHorizontalPadding),
-                contentPadding = PaddingValues(vertical = 8.dp)
+                contentPadding = PaddingValues(vertical = 8.dp),
+                shapes = ButtonDefaults.shapes()
             ) {
-                Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
+                Icon(Symbols.PlayArrowFilled, contentDescription = null, modifier = Modifier.size(16.dp))
                 Spacer(Modifier.width(8.dp))
                 Text(stringResource(R.string.test_alert))
             }
         }
 
-        // === Feedback: sound / vibrate / flash, and how hard ===
+        // === Feedback: sound / vibrate / flash ===
         // The buttons say what they are; a label over them repeated them.
         Column(
             verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -130,9 +127,9 @@ fun CommonAlertSettings(
                 },
                 icon = { mode ->
                     when(mode) {
-                         "Sound" -> if(selectedModes.contains(mode)) Icons.AutoMirrored.Filled.VolumeUp else Icons.Filled.VolumeOff
-                         "Vibrate" -> if(selectedModes.contains(mode)) Icons.Default.Vibration else Icons.Default.Smartphone
-                         "Flash" -> if(selectedModes.contains(mode)) Icons.Default.FlashOn else Icons.Default.FlashOff
+                         "Sound" -> if(selectedModes.contains(mode)) Symbols.VolumeUpFilled else Symbols.VolumeOffFilled
+                         "Vibrate" -> if(selectedModes.contains(mode)) Symbols.VibrationFilled else Symbols.SmartphoneFilled
+                         "Flash" -> if(selectedModes.contains(mode)) Symbols.FlashOnFilled else Symbols.FlashOffFilled
                          else -> null
                     }
                 },
@@ -162,7 +159,7 @@ fun CommonAlertSettings(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Icon(
-                            Icons.Default.MusicNote,
+                            Symbols.MusicNoteFilled,
                             contentDescription = null,
                             tint = MaterialTheme.colorScheme.primary,
                             modifier = Modifier.size(24.dp)
@@ -186,8 +183,9 @@ fun CommonAlertSettings(
             }
 
             // The two things people come back to: does it get through silent mode,
-            // and when is it allowed to fire at all.
-            AnimatedVisibility(visible = config.soundEnabled) {
+            // and when is it allowed to fire at all. Silent mode holds back the
+            // vibration as well as the sound, so a vibration-only alert keeps its switch.
+            AnimatedVisibility(visible = config.soundEnabled || config.vibrationEnabled) {
                 ClickableToggleRow(
                     title = stringResource(R.string.override_silent_mode),
                     subtitle = stringResource(R.string.override_silent_mode_desc),
@@ -201,9 +199,9 @@ fun CommonAlertSettings(
                 startMinute = config.activeStartMinute,
                 endHour = config.activeEndHour,
                 endMinute = config.activeEndMinute,
-                onEnabledChange = { onConfigChange(config.copy(timeRangeEnabled = it)) },
-                onStartChange = { hour, minute -> onConfigChange(config.copy(activeStartHour = hour, activeStartMinute = minute)) },
-                onEndChange = { hour, minute -> onConfigChange(config.copy(activeEndHour = hour, activeEndMinute = minute)) }
+                onEnabledChange = { onConfigChange(config.withTimeRangeEnabled(it)) },
+                onStartChange = { hour, minute -> onConfigChange(config.withActiveStart(hour, minute)) },
+                onEndChange = { hour, minute -> onConfigChange(config.withActiveEnd(hour, minute)) }
             )
 
             // === Advanced: collapsed, one row, everything set once and left alone ===
@@ -216,7 +214,7 @@ fun CommonAlertSettings(
             // still claim its 16dp gap and leave a blank band under the card.
             AnimatedVisibility(visible = advancedExpanded) {
                 Column(modifier = Modifier.padding(top = 16.dp, bottom = 16.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
-                    // === Intensity: soft to escalating ===
+                    // === Overall alert intensity ===
                     AnimatedVisibility(visible = config.soundEnabled || config.vibrationEnabled) {
                         Column(modifier = Modifier.padding(horizontal = sectionHorizontalPadding)) {
                             run {
@@ -241,6 +239,18 @@ fun CommonAlertSettings(
                                 )
                             }
                         }
+                    }
+
+                    AnimatedVisibility(visible = config.soundEnabled) {
+                        DurationSlider(
+                            label = stringResource(R.string.alert_sound_volume),
+                            value = config.soundVolumePercent,
+                            range = tk.glucodata.alerts.AlertSoundVolume.MIN_PERCENT..tk.glucodata.alerts.AlertSoundVolume.MAX_PERCENT,
+                            stepSize = 5,
+                            onValueChange = { onConfigChange(config.copy(soundVolumePercent = it)) },
+                            modifier = Modifier.padding(horizontal = sectionHorizontalPadding),
+                            valueText = { "$it%" }
+                        )
                     }
 
                     // === Notification / alarm / both ===
@@ -304,7 +314,7 @@ fun CommonAlertSettings(
                                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                                         ) {
                                             Icon(
-                                                Icons.Default.Warning,
+                                                Symbols.WarningFilled,
                                                 contentDescription = null,
                                                 tint = MaterialTheme.colorScheme.error,
                                                 modifier = Modifier.size(18.dp)
@@ -363,9 +373,10 @@ fun CommonAlertSettings(
                             .fillMaxWidth()
                             .padding(horizontal = sectionHorizontalPadding)
                             .padding(bottom = 16.dp),
-                        contentPadding = PaddingValues(vertical = 8.dp)
+                        contentPadding = PaddingValues(vertical = 8.dp),
+                        shapes = ButtonDefaults.shapes()
                     ) {
-                        Icon(Icons.Default.RestartAlt, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Icon(Symbols.RestartAltFilled, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(8.dp))
                         Text(stringResource(R.string.alert_reset_defaults))
                     }
@@ -411,12 +422,11 @@ internal fun AdvancedSectionHeader(expanded: Boolean, onToggle: () -> Unit, modi
             Text(
                 stringResource(R.string.advanced),
                 style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.Medium,
                 color = MaterialTheme.colorScheme.onSurface,
                 modifier = Modifier.weight(1f)
             )
             Icon(
-                Icons.Default.ExpandMore,
+                Symbols.ExpandMoreFilled,
                 contentDescription = null,
                 tint = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.rotate(rotation)

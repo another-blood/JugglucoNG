@@ -5,6 +5,8 @@
 
 package tk.glucodata.ui
 
+import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Column
@@ -18,12 +20,8 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowRightAlt
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.material.icons.filled.EditNote
-import androidx.compose.material.icons.filled.Nfc
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.Icon
@@ -53,6 +51,7 @@ import tk.glucodata.R
 import tk.glucodata.data.journal.JournalInsulinPreset
 import java.text.DateFormat
 import java.util.Date
+import tk.glucodata.ui.symbols.Symbols
 
 /**
  * A pen is tapped against the phone from wherever the user happens to be, so this hangs at
@@ -93,8 +92,7 @@ fun InsulinPenScanSheetHost() {
             // No icon tile on the header: everything in the sheet then shares one left edge.
             Text(
                 stringResource(R.string.insulin_pen_name, result.serial),
-                style = MaterialTheme.typography.titleLarge,
-                fontWeight = FontWeight.SemiBold,
+                style = MaterialTheme.typography.titleLargeEmphasized,
             )
             Spacer(Modifier.size(4.dp))
             Text(
@@ -116,6 +114,8 @@ fun InsulinPenScanSheetHost() {
                         selected = preset.id == chosenInsulin?.id,
                         onClick = { chosenInsulinId = preset.id },
                         label = { Text(preset.displayName) },
+                        shapes = FilterChipDefaults.shapes(),
+                        colors = FilterChipDefaults.filterChipColors(),
                     )
                 }
             }
@@ -138,7 +138,9 @@ fun InsulinPenScanSheetHost() {
                         } else {
                             offered.map(PenDose::relativeSeconds).toSet()
                         }
-                    }
+                    },
+                    shapes = ButtonDefaults.shapes(),
+                    contentPadding = ButtonDefaults.TextButtonContentPadding
                 ) {
                     Text(
                         stringResource(
@@ -205,6 +207,8 @@ fun InsulinPenScanSheetHost() {
                 },
                 enabled = selected.isNotEmpty() && chosenInsulin != null,
                 modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp),
+                shapes = ButtonDefaults.shapes(),
+                contentPadding = ButtonDefaults.ContentPadding,
             ) {
                 Text(stringResource(R.string.insulin_pen_add_doses, selected.size))
             }
@@ -264,24 +268,24 @@ private fun DoseRow(
                     horizontalArrangement = Arrangement.spacedBy(1.dp),
                 ) {
                     Icon(
-                        imageVector = Icons.Default.EditNote,
+                        imageVector = Symbols.EditNoteFilled,
                         contentDescription = null,
                         tint = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.size(18.dp),
                     )
                     Icon(
-                        imageVector = Icons.AutoMirrored.Filled.ArrowRightAlt,
+                        imageVector = Symbols.ArrowRightAltFilled,
                         contentDescription = null,
                         tint = MaterialTheme.colorScheme.primary,
                         modifier = Modifier.size(16.dp),
                     )
                     Icon(
-                        imageVector = Icons.Default.Nfc,
+                        imageVector = Symbols.NfcFilled,
                         contentDescription = null,
                         tint = MaterialTheme.colorScheme.primary,
                         modifier = Modifier.size(18.dp),
                     )
-                    Spacer(Modifier.width(3.dp))
+                    Spacer(Modifier.width(4.dp))
                     Text(
                         at,
                         style = MaterialTheme.typography.labelMedium,

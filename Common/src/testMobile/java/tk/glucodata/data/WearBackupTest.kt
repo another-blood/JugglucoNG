@@ -205,7 +205,28 @@ class WearBackupTest {
         } }
     }
 
+    // The app caches its Room singletons across Robolectric test methods.
+    // Only create/drop this test's isolated in-memory instances. Never touch a real database.
+    private val saved = mutableListOf<Pair<java.lang.reflect.Field,Any?>>()
+    private val dbs = mutableListOf<androidx.room.RoomDatabase>()
+    private fun initContext() {
+        val calibration = tk.glucodata.data.calibration.CalibrationDatabase::class.java
+        for (db in listOf(database(), Room.inMemoryDatabaseBuilder(ctx,calibration).allowMainThreadQueries().build())) {
+            val field=db.javaClass.superclass!!.getDeclaredField("INSTANCE").apply { isAccessible=true }
+            saved.add(field to field.get(null))
+            field.set(null,db)
+            dbs.add(db)
+        }
+        ctx.getSharedPreferences("wear_calibration_boundaries",0).edit().clear().commit()
+        ctx.getSharedPreferences("calibration_prefs",0).edit().putBoolean("calibration_sensor_enablement_migrated",true).commit()
+        tk.glucodata.data.calibration.CalibrationManager.init(ctx)
+    }
+    @After fun releaseDbs() {
+        saved.forEach { (f,v) -> f.set(null,v) }
+        dbs.forEach { it.close() }
+    }
     @Test fun actualGzipHistoryCodecAndPreflight() = runBlocking {
+        initContext()
         ctx.getSharedPreferences("calibration_prefs",0).edit().putBoolean("calibration_sensor_enablement_migrated",true).commit()
         tk.glucodata.data.calibration.CalibrationManager.init(ctx)
         val db=HistoryDatabase.getInstance(ctx)

@@ -1,6 +1,10 @@
 package tk.glucodata.data
 
 import android.content.Context
+import kotlinx.coroutines.runBlocking
+import tk.glucodata.data.food.FoodDetailsBackup
+import tk.glucodata.data.food.FoodLibrary
+import tk.glucodata.data.food.FoodLibraryDatabase
 import android.net.Uri
 import androidx.room.withTransaction
 import kotlinx.coroutines.Dispatchers
@@ -23,6 +27,9 @@ import tk.glucodata.data.journal.JournalInsulinPresetEntity
 import tk.glucodata.data.journal.JournalPendingDeleteEntity
 import tk.glucodata.drivers.sibionics.SibionicsSourceJournalBackup
 import java.io.File
+import tk.glucodata.drivers.aidex.native.ble.AiDexBleManager
+import tk.glucodata.drivers.aidex.AiDexSourceJournalBackup
+import tk.glucodata.drivers.aidex.AiDexSampleJournal
 import java.text.SimpleDateFormat
 import java.util.Locale
 import java.util.concurrent.TimeUnit
@@ -134,7 +141,7 @@ object ExportPackageExporter {
         val appContext = context.applicationContext
         return withContext(Dispatchers.IO) {
             runCatching {
-                readPayload(appContext, uri).optString("schema") == SCHEMA
+                readSchema(appContext, uri) == SCHEMA
             }.getOrDefault(false)
         }
     }
@@ -143,7 +150,7 @@ object ExportPackageExporter {
         val appContext = context.applicationContext
         return withContext(Dispatchers.IO) {
             runCatching {
-                classifyPayload(readPayload(appContext, uri))
+                classifyPayload(JSONObject().put("schema", readSchema(appContext, uri)))
             }.getOrDefault(ImportFileType.OTHER)
         }
     }
@@ -190,7 +197,9 @@ object ExportPackageExporter {
         require(schemaVersion in 1..SCHEMA_VERSION) {
             "Unsupported export package version: $schemaVersion"
         }
-        val sections = payload.optJSONArray("sections") ?: error("Backup section list is missing")
+        val sections = payload.optJSONArray("sections") ?: if (schemaVersion == 1 && !payload.has("sections")) {
+            JSONArray(listOf("settings", "history", "calibrations").filter { payload.has(it) })
+        } else error("Backup section list is missing")
         val sectionNames = buildSet {
             for (index in 0 until sections.length()) add(sections.getString(index))
         }
@@ -328,6 +337,17 @@ object ExportPackageExporter {
             if (history!=null && !applied.protectedSettings) HistoryRestoreTask.markSettingsDone(context)
             applied.takeUnless { it.protectedSettings }
         }
+        // Old v1 AiDex packages distinguish the requested selector from the
+        // applied one. Only carry an inactive sensor's request, never live state.
+        if (version == 1 && guarded && !WearRestore.protectRuntime(context) && activeAiDexWriters().isEmpty()) {
+            val requests = payload.optJSONObject("settings")?.optJSONObject("sharedPreferences")
+                ?.optJSONObject("AiDexNativePrefs")?.optJSONObject("values")
+            val prefs = context.getSharedPreferences("AiDexNativePrefs", Context.MODE_PRIVATE)
+            requests?.keys()?.asSequence()?.filter { it.startsWith("algorithmMode_X-") }?.forEach { key ->
+                val value = requests.getJSONObject(key).optInt("value", -1)
+                if (value in listOf(0,8,9) && prefs.contains(key)) prefs.edit().putInt(key,value).apply()
+            }
+        }
         val calibrationCount=payload.optJSONObject("calibrations")?.let {
             importCalibrationSection(context,it,guarded || WearRestore.protectRuntime(context),
                 if (history!=null) summary.journal.entryIds else null)
@@ -362,7 +382,7 @@ object ExportPackageExporter {
                 validateExportPackagePayload(payload)
                 val summary = wearMaintenance.withLock {
                     resumeHistoryLocked(appContext)
-                    importHistoryLocked(appContext,history,schemaVersion,protectedDestination(appContext))
+                    importHistoryLocked(appContext,history,schemaVersion,protectedDestination(appContext), source = payload)
                 }
                 HistoryOnlyImport(summary.readings,summary.displaySerial,summary.report)
             }
@@ -528,7 +548,7 @@ object ExportPackageExporter {
             database.journalDao().getEntries()
         }
         val insulinPresets = database.journalDao().getInsulinPresets()
-        val foods = database.journalDao().getFoods()
+        val (foods, details) = FoodLibrary(database.journalDao(), FoodLibraryDatabase.getInstance(context).foodDetailsDao()).snapshot()
         val pendingJournalDeletes = database.journalDao().getPendingNightscoutDeletes()
             .filter { it.deletedAt >= startMillis }
 
@@ -552,11 +572,12 @@ object ExportPackageExporter {
             .put("rangeEndEpochMillis", endMillis)
             .put("storedUnit", "mg/dL")
             .put("wearCatalog", catalog)
+            .put("journalFoodDetails", FoodDetailsBackup.toJson(details))
             .put("recordedDisplays", JSONArray(recorded))
             .put(
                 "readings",
-                JSONArray().also { array ->
-                    readings.forEach { array.put(it.toJson(isMmol, viewModeOf, sealedOf)) }
+                StreamedJsonArray { emit ->
+                    readings.forEach { emit(it.toJson(isMmol, viewModeOf, sealedOf)) }
                 }
             )
             .put(
@@ -579,9 +600,7 @@ object ExportPackageExporter {
             )
             .put(
                 "deletedReadings",
-                JSONArray().also { array ->
-                    deletedReadings.forEach { array.put(it.toJson()) }
-                }
+                StreamedJsonArray { emit -> deletedReadings.forEach { emit(it.toJson()) } }
             )
             .put(
                 "pendingJournalDeletes",
@@ -609,6 +628,14 @@ object ExportPackageExporter {
                 excluded.getOrPut(folder) { hashSetOf() }.addAll(rows.map { it.timestamp })
             }
         }
+        // The native source journal may also contain samples that have since been deleted.
+        val removed = deleted.mapTo(hashSetOf()) { it.timestamp / 60_000L }
+        AiDexSourceJournalBackup.collect(context.filesDir).forEach { (relativePath, bytes) ->
+            val filtered = AiDexSampleJournal.withoutMinutes(bytes, removed)
+            if (filtered.isNotEmpty()) result.put(relativePath, JSONObject()
+                .put("byteCount", filtered.size)
+                .put("base64", android.util.Base64.encodeToString(filtered, android.util.Base64.NO_WRAP)))
+        }
         SibionicsSourceJournalBackup.collect(context.filesDir).forEach { (relativePath, file) ->
             val bytes=tk.glucodata.drivers.sibionics.SibionicsSampleJournal(file)
                 .backupBytes(excluded[file.parentFile?.name].orEmpty()) ?: return@forEach
@@ -632,7 +659,8 @@ object ExportPackageExporter {
             val entry = journals.optJSONObject(relativePath) ?: continue
             val encoded = entry.optString("base64").takeIf { it.isNotBlank() } ?: continue
             val bytes = android.util.Base64.decode(encoded, android.util.Base64.DEFAULT)
-            require(SibionicsSourceJournalBackup.isJournalPath(relativePath))
+            require(SibionicsSourceJournalBackup.isJournalPath(relativePath) || AiDexSourceJournalBackup.isJournalPath(relativePath))
+            if (AiDexSourceJournalBackup.isJournalPath(relativePath)) continue // handled under driver ownership
             // Never import another probe's index into the live journal. WearReplay consults
             // these archives only by exact device, timestamp, index and raw fingerprint.
             val path=File(context.filesDir,relativePath)
@@ -660,7 +688,7 @@ object ExportPackageExporter {
         val names = journals.keys()
         while (names.hasNext()) {
             val relativePath = names.next()
-            require(SibionicsSourceJournalBackup.isJournalPath(relativePath)) {
+            require(SibionicsSourceJournalBackup.isJournalPath(relativePath) || AiDexSourceJournalBackup.isJournalPath(relativePath)) {
                 "Backup contains an unsupported sensor journal: $relativePath"
             }
             val entry = journals.optJSONObject(relativePath)
@@ -668,6 +696,7 @@ object ExportPackageExporter {
             val encoded = entry.optString("base64")
             require(encoded.isNotBlank()) { "Sensor journal data is missing: $relativePath" }
             val bytes=android.util.Base64.decode(encoded, android.util.Base64.DEFAULT)
+            if (AiDexSourceJournalBackup.isJournalPath(relativePath)) AiDexSampleJournal.decode(bytes)
             if (entry.has("byteCount")) require(entry.getLong("byteCount")==bytes.size.toLong())
         }
     }
@@ -731,19 +760,92 @@ object ExportPackageExporter {
             CalibrationDatabase.getInstance(context).calibrationDao().getAllSync().isNotEmpty()
     }
 
+    private fun activeAiDexWriters() = tk.glucodata.SensorBluetooth.mygatts()
+        .filterIsInstance<AiDexBleManager>().sortedBy { it.SerialNumber }
+
+    /** Only mutation holds writer locks; preflight/model fitting never blocks live storage. */
+    private fun <T> withAiDexHistoryWriters(sensorIds: Set<String>, work: (List<AiDexBleManager>) -> T): T {
+        val drivers = activeAiDexWriters().filter { it.SerialNumber.uppercase(Locale.ROOT) in sensorIds }
+        fun locked(index: Int): T = if (index == drivers.size) work(drivers)
+            else drivers[index].withHistoryImportLock { locked(index + 1) }
+        return locked(0)
+    }
+
+    private suspend fun mergeWithAiDex(
+        context: Context, history: JSONObject, readings: List<HistoryReading>,
+        catalog: WearBackup.Catalog?, deleted: List<DeletedHistoryReading>, displays: List<ReadingDisplay>,
+        source: JSONObject?, stage: () -> Unit,
+    ): WearRestoreReport {
+        val database = HistoryDatabase.getInstance(context)
+        val drivers = activeAiDexWriters()
+        val payload = source ?: JSONObject().put("history", history)
+        val plan = AiDexHistoryImport.prepare(context, payload, readings.groupingBy { it.sensorSerial }.eachCount(), drivers)
+        if (plan.sensorIds.isEmpty()) {
+            stage()
+            return WearRestore.merge(database, CgmProvenance.store(context), catalog, readings, deleted, displays)
+        }
+        // Bound v3 values and their version chains are immutable. Only the legacy
+        // managed algorithm (v1/v2) can normalize a conflicting incoming minute.
+        if (catalog != null) plan.requireMatchingModes()
+        readings.forEach(plan::validate)
+        plan.rebuildConflicts()
+        val normalized = readings.map { row -> row to plan.normalized(row) }
+        val merged = normalized.map { (row, rebuilt) -> if (rebuilt == null) row else row.copy(
+            value = rebuilt.glucoseMgDl, rawValue = rebuilt.source.rawMgDl.takeIf { it.isFinite() } ?: 0f,
+            rate = rebuilt.rateMgDlPerMinute.takeIf { it.isFinite() },
+        ) }
+        val journals = history.optJSONObject("sensorSourceJournals")
+        val originals = plan.sensorIds.mapNotNull { id ->
+            val path = AiDexSourceJournalBackup.file(context.filesDir, id).relativeTo(context.filesDir).invariantSeparatorsPath
+            val encoded = journals?.optJSONObject(path)?.optString("base64") ?: return@mapNotNull null
+            path to android.util.Base64.decode(encoded, android.util.Base64.DEFAULT)
+        }
+        return withAiDexHistoryWriters(plan.sensorIds) { current ->
+            drivers.filter { it.SerialNumber.uppercase(Locale.ROOT) in plan.sensorIds }.forEach { old ->
+                check(current.any { it === old }) { "AiDex sensor changed during import" }
+            }
+            plan.establishOwnership(current) {
+                originals.forEach { (path, bytes) -> AiDexSourceJournalBackup.restore(context.filesDir, path, bytes) }
+            }
+            plan.checkOwnership(current)
+            stage()
+            runBlocking {
+                WearRestore.merge(database, CgmProvenance.store(context), catalog, merged, deleted, displays) { accepted ->
+                    val keys = accepted.mapTo(hashSetOf()) { it.sensorSerial to it.timestamp }
+                    val rebuiltRows = normalized.filter { it.second != null && (it.first.sensorSerial to it.first.timestamp) in keys }
+                    val uncertainty = database.readingUncertaintyDao()
+                    rebuiltRows.groupBy { it.first.sensorSerial }.forEach { (serial, rows) ->
+                        rows.map { it.first.timestamp / 60_000L * 60_000L }.distinct().chunked(500)
+                            .forEach { uncertainty.deleteForSensorMinutes(serial, it) }
+                    }
+                    uncertainty.insertAll(rebuiltRows.mapNotNull { (row, rebuilt) -> rebuilt!!.uncertainty?.let { estimate ->
+                        ReadingUncertainty(row.sensorSerial, row.timestamp / 60_000L * 60_000L,
+                            estimate.lower90Mmol * tk.glucodata.drivers.aidex.adaptive2.AiDexAdaptiveV2.MGDL_PER_MMOL,
+                            estimate.upper90Mmol * tk.glucodata.drivers.aidex.adaptive2.AiDexAdaptiveV2.MGDL_PER_MMOL,
+                            0.9f, estimate.confidence, estimate.artifactProbability).takeIf { it.isUsable }
+                    } })
+                }
+            }
+        }
+    }
+
     private suspend fun importHistoryLocked(
         context: Context, history: JSONObject, version: Int, protect: Boolean,
-        full: JSONObject?=null, retry: Boolean=false
+        full: JSONObject?=null, retry: Boolean=false, source: JSONObject? = full
     ): HistoryImportSummary {
         check(HistoryDatabase.getInstance(context).wearHistoryDao().pending().isEmpty()) { "清理尚未完成" }
-        HistoryRestoreTask.stage(context,version,history,clean=full!=null && !protect,full=full,continuing=retry || protect)
-        return restoreLocked(context,history,version,protect).also { HistoryRestoreTask.complete(context) }
+        return restoreLocked(context,history,version,protect,source) {
+            runBlocking {
+                HistoryRestoreTask.stage(context,version,history,clean=full!=null && !protect,full=full,
+                    continuing=retry || protect, source=source)
+            }
+        }.also { HistoryRestoreTask.complete(context) }
     }
 
     internal suspend fun resumeHistoryLocked(context: Context) {
         if (!HistoryRestoreTask.pending(context)) return
         val task=HistoryRestoreTask.read(context)
-        restoreLocked(context,task.getJSONObject("history"),task.getInt("schemaVersion"),true)
+        restoreLocked(context,task.getJSONObject("history"),task.getInt("schemaVersion"),true,task) {}
         HistoryRestoreTask.complete(context)
     }
 
@@ -761,7 +863,7 @@ object ExportPackageExporter {
     }
 
     private suspend fun restoreLocked(
-        context: Context, history: JSONObject, version: Int, protect: Boolean
+        context: Context, history: JSONObject, version: Int, protect: Boolean, source: JSONObject?, stage: () -> Unit
     ): HistoryImportSummary {
         val database = HistoryDatabase.getInstance(context)
         val readings = history.getJSONArray("readings").toHistoryReadings(version>=3)
@@ -773,11 +875,14 @@ object ExportPackageExporter {
         val deletedReadings = history.optJSONArray("deletedReadings").toDeletedReadings()
         val pendingJournalDeletes = history.optJSONArray("pendingJournalDeletes").toPendingJournalDeletes()
 
-        val report = WearRestore.merge(database,CgmProvenance.store(context),catalog,readings,deletedReadings,displays)
+        val details = FoodDetailsBackup.fromJson(history.optJSONArray("journalFoodDetails"))
+        val report = mergeWithAiDex(context,history,readings,catalog,deletedReadings,displays,source,stage)
         if (!protect && !WearRestore.protectRuntime(context) && report.added>0 && catalog!=null &&
             report.conflicts==0 && report.deleted==0) restoreBoundaries(context,history,version)
         val journal = database.journalDao()
         val merged=database.withTransaction { JournalRestore.merge(journal,entries,foods,insulinPresets) }
+        if (details.isNotEmpty()) FoodLibrary(journal, FoodLibraryDatabase.getInstance(context).foodDetailsDao())
+            .mergeDetails(merged.foodIds, details)
         if (merged.entries>0) tk.glucodata.NightscoutUploadWake.afterJournalChange()
         if (!protect && pendingJournalDeletes.isNotEmpty()) {
             for (tombstone in pendingJournalDeletes) {
@@ -1012,6 +1117,7 @@ object ExportPackageExporter {
             .put("userValue", userValue.toDouble())
             .put("isEnabled", isEnabled)
             .put("isRawMode", isRawMode)
+            .put("valueUnit", valueUnit)
             .put("journalEntryId", journalEntryId ?: JSONObject.NULL)
     }
 
@@ -1195,6 +1301,7 @@ object ExportPackageExporter {
                         userValue = item.optDouble("userValue", 0.0).toFloat(),
                         isEnabled = item.optBoolean("isEnabled", true),
                         isRawMode = item.optBoolean("isRawMode", false),
+                        valueUnit = item.optInt("valueUnit", -1).also { require(it in -1..1) },
                         journalEntryId = item.optNullableLong("journalEntryId")
                     )
                 )
@@ -1258,10 +1365,12 @@ object ExportPackageExporter {
         return if (isNull(name) || !has(name)) null else optLong(name)
     }
 
-    private fun readPayload(context: Context, uri: Uri): JSONObject {
+    private fun readSchema(context: Context, uri: Uri) =
+        context.contentResolver.openInputStream(uri)?.use(ExportPackageCodec::readSchema)
+
+    private suspend fun readPayload(context: Context, uri: Uri): JSONObject {
         val inputStream = context.contentResolver.openInputStream(uri)
             ?: error("Could not open import source")
-        val text = ExportPackageCodec.readUtf8(inputStream)
-        return JSONObject(text)
+        return inputStream.use { ExportPackageCodec.readJson(it) }
     }
 }

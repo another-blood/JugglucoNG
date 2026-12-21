@@ -5,7 +5,8 @@ import tk.glucodata.CgmProvenanceStore
 /** Caller owns the Room transaction. All numeric IDs belong to the exporting database. */
 internal data class JournalMerge(
     val entries: Int = 0, val foods: Int = 0, val presets: Int = 0,
-    val repeated: Int = 0, val conflicts: Int = 0, val entryIds: Map<Long,Long> = emptyMap()
+    val repeated: Int = 0, val conflicts: Int = 0, val entryIds: Map<Long,Long> = emptyMap(),
+    val foodIds: Map<Long,Long> = emptyMap()
 ) {
     fun label() = "日志新增 $entries · 重复 $repeated · 冲突或已删 $conflicts · 食物新增 $foods · 预设新增 $presets"
 }
@@ -99,6 +100,6 @@ internal object JournalRestore {
             if (row.id !in ambiguous && row.id!=0L) ids[row.id]=localId
             added++
         }
-        return JournalMerge(added,foodMap.added,presetMap.added,repeated,conflicts,ids)
+        return JournalMerge(added,foodMap.added,presetMap.added,repeated,conflicts,ids,foodMap.ids)
     }
 }

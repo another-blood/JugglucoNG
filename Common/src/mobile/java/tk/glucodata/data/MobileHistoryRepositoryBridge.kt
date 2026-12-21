@@ -16,6 +16,14 @@ object MobileHistoryRepositoryBridge : HistoryRepositoryBridge {
     override fun prepareCgmReadings(sensorSerial: String, readings: List<tk.glucodata.CgmComputedReading>): List<tk.glucodata.CgmComputedReading> =
         kotlinx.coroutines.runBlocking { HistoryRepository().prepareCgmReadings(sensorSerial, readings) }
 
+    // No display overlays, fallback sensors or anonymous CSV readings may seed a driver.
+    override fun getDriverHistory(serial: String): List<GlucosePoint> = kotlinx.coroutines.runBlocking {
+        val ids = tk.glucodata.SensorIdentity.resolveRoomQuerySensorIds(serial).ifEmpty { listOf(serial) }
+        HistoryDatabase.getInstance(tk.glucodata.Applic.app).historyDao().getReadingsSinceForSensors(ids, 0L)
+            .filterNot { HistoryRepository.isImportedHistorySerial(it.sensorSerial) || it.source == tk.glucodata.GlucoseReadingSource.IMPORT }
+            .map { GlucosePoint(it.timestamp, it.value, it.rawValue).apply { sensorSerial = it.sensorSerial } }
+    }
+
     override fun resetBackfillFlag() = HistoryRepository.resetBackfillFlag()
 
     override fun storeAidexReadingAsync(timestamp: Long, valueMmol: Float, source: Int) =

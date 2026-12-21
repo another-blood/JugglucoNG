@@ -49,6 +49,18 @@ public    void handlealarm() {
     final long nu = System.currentTimeMillis();
         boolean shouldwake = Natives.shouldwakesender();
         final long tryagain = nu + Notify.glucosetimeout;
+        if(!SensorIdentity.hasMainSensor()) {
+            // Nothing can have gone silent. The next reading arms this alarm again, so unless
+            // a sender still has to be woken, let it lapse.
+            if(doLog) {Log.i(LOG_ID, "handlealarm no sensor");};
+            Notify.stoplossalarm();
+            if(shouldwake) {
+                LossOfSensorAlarm.setalarm(Applic.app, tryagain);
+                MessageSender.sendwakestream();
+                Natives.wakestreamsender();
+                }
+            return;
+            }
 
     long nexttime=tryagain;
         if(!haslossalarm) {
@@ -67,11 +79,11 @@ public    void handlealarm() {
                     long lasttime=Natives.lastglucosetime( );
                     if(lasttime!=0L)
                         wastime=lasttime;
-                    Notify.onenot.lossalarm(wastime);
-                     if(SuperGattCallback.doWearInt)  {
+                    // A suppressed outage remains pending for the next scheduled check.
+                    saidloss = Notify.onenot.lossalarm(wastime);
+                     if(saidloss && SuperGattCallback.doWearInt)  {
                         WearInt.missingalarm(nu /*SIC, that what xDrip is doing*/);
                         }
-                    saidloss = true;
                     }
                  else {
                     Notify.onenot.oldnotification(wastime);

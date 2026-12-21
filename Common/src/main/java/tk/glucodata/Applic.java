@@ -213,23 +213,15 @@ public class Applic extends Application implements androidx.work.Configuration.P
         ;
     }
 
-    public static boolean isWatchNotifyEnabled() {
-        return Notify.alertwatch;
-    }
-
-    public static void setWatchNotifyEnabled(boolean on) {
-        if (app != null) {
-            app.setnotify(on);
-        } else {
-            Notify.alertwatch = on;
-        }
-    }
-
     public void setunit(int unit) {
+        // First label legacy rows using the old preference, then refresh their
+        // display projection after changing it. Startup sets units separately.
+        CalibrationProfileAccess.onDisplayUnitChanged();
         if (Applic.unit != unit)
             SuperGattCallback.previousglucosevalue = 0.0f;
         Natives.setunit(unit);
         Notify.mkunitstr(app, unit);
+        CalibrationProfileAccess.onDisplayUnitChanged();
     }
 
     public void sendlabels() {
@@ -519,6 +511,10 @@ public class Applic extends Application implements androidx.work.Configuration.P
         }
         ;
         SensorBluetooth.destructor();
+        // The teardown frees every callback, including a Nightscout follower that never used
+        // Bluetooth, and cancels its poll alarm with it.
+        tk.glucodata.drivers.nightscout.NightscoutFollowerRegistry.INSTANCE.ensureFollowerRunning(app);
+        tk.glucodata.share.lumiflex.LumiflexFollowerRegistry.refresh(app);
         if (Natives.activeBackupHostNr() <= 0) {
             keeprunning.stop();
         }
@@ -740,6 +736,7 @@ public class Applic extends Application implements androidx.work.Configuration.P
                             ;
                             tk.glucodata.drivers.nightscout.NightscoutFollowerRegistry.INSTANCE
                                     .recoverOnNetworkAvailable(Applic.this);
+                            tk.glucodata.share.lumiflex.LumiflexFollowerRegistry.refresh(Applic.this);
                             final boolean wearos = useWearos();
                             if (wearos) {
                                 Natives.networkpresent();
@@ -983,6 +980,10 @@ public class Applic extends Application implements androidx.work.Configuration.P
             // can repair polling without waiting for MainActivity to initialize Bluetooth.
             tk.glucodata.drivers.nightscout.NightscoutFollowerRegistry.INSTANCE
                     .restoreConfiguredFollower(this);
+            // Followers an earlier URL change left behind as the main sensor.
+            tk.glucodata.drivers.nightscout.NightscoutFollowerRegistry.INSTANCE
+                    .reconcileOrphanedFollowers(this);
+            tk.glucodata.share.lumiflex.LumiflexFollowerRegistry.reconcile(this);
             initialize();
 
             // Load the glucose colour palette + per-band overrides before any
@@ -1003,11 +1004,21 @@ public class Applic extends Application implements androidx.work.Configuration.P
                 String currentSensor = Natives.lastsensorname();
                 if (currentSensor != null && !currentSensor.isEmpty()
                         && !tk.glucodata.SensorIdentity.hasNativeSensorBacking(currentSensor)) {
-                    tk.glucodata.ManagedCurrentSensor.set(currentSensor);
-                    Natives.setcurrentsensor("");
-                    Log.i("Applic", "Moved virtual current sensor '" + currentSensor + "' out of native lastsensorname");
-                    currentSensor = "";
+                    if (tk.glucodata.SensorIdentity.nativeMirrorSensorName(currentSensor) != null) {
+                        // A driver's native mirror (Ottai, Sibionics, followers) is a real native
+                        // sensor; native current must stay on it for the web server and watch value.
+                        if (tk.glucodata.ManagedCurrentSensor.get() == null) {
+                            tk.glucodata.ManagedCurrentSensor.set(currentSensor);
+                        }
+                    } else {
+                        tk.glucodata.ManagedCurrentSensor.set(currentSensor);
+                        Natives.setcurrentsensor("");
+                        Log.i("Applic", "Moved virtual current sensor '" + currentSensor + "' out of native lastsensorname");
+                        currentSensor = "";
+                    }
                 }
+                tk.glucodata.CurrentSensorSelection.syncNativeToManaged(
+                        tk.glucodata.SensorIdentity.resolveMainSensor());
                 String[] active = Natives.activeSensors();
                 if ((currentSensor == null || currentSensor.isEmpty())
                         && tk.glucodata.ManagedCurrentSensor.get() == null
@@ -1053,6 +1064,12 @@ public class Applic extends Application implements androidx.work.Configuration.P
             }
             VariantBootstrapAccess.create().start(this);
             SensorOwnershipRuntime.start();
+            if (!isWearable) {
+                // Widgets keep their last picture across a process death, but the expiry
+                // alarm does not survive it. Redraw them from the saved reading: a fresh
+                // one re-arms its expiry, an expired one becomes "No new value since …".
+                GlucoseUpdateBroadcaster.send(this);
+            }
             if (isWearable) {
                 var refresh = GlucoseValueRefreshAccess.get();
                 if (refresh != null) refresh.updateAll();

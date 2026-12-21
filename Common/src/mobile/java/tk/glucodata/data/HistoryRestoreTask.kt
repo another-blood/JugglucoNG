@@ -19,7 +19,7 @@ internal object HistoryRestoreTask {
     // always use the conservative history-only path.
     private fun receipt(c: Context)=c.getSharedPreferences("wear_restore_receipt",Context.MODE_PRIVATE)
 
-    private fun digest(payload: JSONObject): String {
+    private suspend fun digest(payload: JSONObject): String {
         val digest=java.security.MessageDigest.getInstance("SHA-256")
         val sink=object: java.io.OutputStream() {
             override fun write(b: Int) = digest.update(b.toByte())
@@ -47,8 +47,8 @@ internal object HistoryRestoreTask {
             db.historyDao().getDeletedReadingsSince(0).size==(history.optJSONArray("deletedReadings")?.length() ?: 0)
     }
 
-    fun stage(context: Context, version: Int, history: JSONObject,
-              clean: Boolean = false, full: JSONObject? = null, continuing: Boolean = false) {
+    suspend fun stage(context: Context, version: Int, history: JSONObject,
+              clean: Boolean = false, full: JSONObject? = null, continuing: Boolean = false, source: JSONObject? = full) {
         check(!pending(context))
         if (!continuing) {
             clearReceipt(context)
@@ -56,6 +56,13 @@ internal object HistoryRestoreTask {
         }
         val task = JSONObject().put("schema",ExportPackageExporter.SCHEMA).put("schemaVersion",version)
             .put("sections",JSONArray().put("history")).put("history",history)
+        // Keep only the original selector evidence for a crash during a history-only restore.
+        source?.optJSONObject("settings")?.optJSONObject("sharedPreferences")?.optJSONObject("AiDexNativePrefs")
+            ?.optJSONObject("values")?.let { values ->
+                val modes = JSONObject()
+                values.keys().asSequence().filter { it.startsWith("algorithm") }.forEach { modes.put(it, values.get(it)) }
+                task.put("aidexModes", modes)
+            }
         val file = AtomicFile(path(context))
         val output = file.startWrite()
         try {
@@ -72,10 +79,14 @@ internal object HistoryRestoreTask {
         }
     }
 
-    fun read(context: Context): JSONObject {
-        val root = JSONObject(AtomicFile(path(context)).openRead().use(ExportPackageCodec::readUtf8))
+    suspend fun read(context: Context): JSONObject {
+        val root = AtomicFile(path(context)).openRead().use { ExportPackageCodec.readJson(it) }
         require(root.getString("schema")==ExportPackageExporter.SCHEMA)
         ExportPackageExporter.validateBackupPayload(root)
+        root.optJSONObject("aidexModes")?.let {
+            root.put("settings", JSONObject().put("sharedPreferences",
+                JSONObject().put("AiDexNativePrefs", JSONObject().put("values", it))))
+        }
         return root
     }
 

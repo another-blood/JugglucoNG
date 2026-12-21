@@ -42,12 +42,21 @@ public class NotificationChartDrawer {
         public final int viewMode;
         public final int color;
         public final List<GlucosePoint> points;
+        /**
+         * Whether this peer's own lane carries an active calibration. Decided once,
+         * where the series is resolved, so the line (the chart model), its forecast
+         * and the y-range all agree about it. A calibrated peer's line is its
+         * calibrated value, and so is the forecast that continues it.
+         */
+        public final boolean hasCalibration;
 
-        public PeerSeries(String sensorId, int viewMode, int color, List<GlucosePoint> points) {
+        public PeerSeries(String sensorId, int viewMode, int color, List<GlucosePoint> points,
+                boolean hasCalibration) {
             this.sensorId = sensorId;
             this.viewMode = viewMode;
             this.color = color;
             this.points = points != null ? points : Collections.emptyList();
+            this.hasCalibration = hasCalibration;
         }
     }
 
@@ -681,12 +690,37 @@ public class NotificationChartDrawer {
         return isDark ? 0x80FFFFFF : 0x80000000;
     }
 
-    private static float predictionUncertainty(NotificationPredictionPoint point, boolean isMmol) {
-        float confidence = Math.max(0f, Math.min(1f, point.confidence));
-        float uncertainty = 1f - confidence;
-        return isMmol
-                ? 0.18f + (uncertainty * 1.3f)
-                : 3.2f + (uncertainty * 24f);
+    private static tk.glucodata.chart.PredictionBand predictionBand(NotificationPredictionSeries series) {
+        if (series.band != null) return series.band;
+        NotificationPredictionPoint first = series.points.get(0);
+        return new tk.glucodata.chart.PredictionBand(first.value, first.confidence, null, first.timestamp);
+    }
+
+    private static tk.glucodata.chart.PredictionBand anchorPredictionBand(
+            NotificationPredictionSeries series, tk.glucodata.chart.ChartSeriesModel model,
+            List<GlucosePoint> rendered, int viewMode, boolean hasCalibration,
+            String sensorId, boolean ribbonEnabled) {
+        NotificationPredictionPoint first = series.points.get(0);
+        GlucoseUncertainty interval = null;
+        boolean raw = series.kind == NotificationPredictionSeries.KIND_RAW ||
+                (series.kind == NotificationPredictionSeries.KIND_CALIBRATED && (viewMode == 1 || viewMode == 3));
+        boolean source = series.kind == NotificationPredictionSeries.KIND_AUTO && (hasCalibration || viewMode == 3);
+        if (ribbonEnabled && !raw) {
+            if (model != null) interval = model.uncertaintyAt(first.timestamp, false, source);
+            else if (rendered != null) {
+                GlucosePoint nearest = null;
+                for (GlucosePoint point : rendered) {
+                    if (point.timestamp / 60_000L != first.timestamp / 60_000L) continue;
+                    if (nearest == null || Math.abs(point.timestamp - first.timestamp) < Math.abs(nearest.timestamp - first.timestamp)) nearest = point;
+                }
+                if (nearest != null && nearest.uncertainty != null && nearest.uncertainty.isUsable()) {
+                    float center = series.kind == NotificationPredictionSeries.KIND_CALIBRATED
+                            ? resolveCalibratedValue(nearest, false, sensorId) : nearest.value;
+                    interval = nearest.uncertainty.shifted(center - nearest.value);
+                }
+            }
+        }
+        return new tk.glucodata.chart.PredictionBand(first.value, first.confidence, interval, first.timestamp);
     }
 
     private static boolean isPrimaryPrediction(NotificationPredictionSeries series, int viewMode) {
@@ -771,7 +805,7 @@ public class NotificationChartDrawer {
         return new PointF(x, y);
     }
 
-    private static void drawPredictionSeries(
+    static void drawPredictionSeries(
             Canvas canvas,
             Paint baseLinePaint,
             DisplayMetrics dm,
@@ -825,6 +859,8 @@ public class NotificationChartDrawer {
         }
 
         boolean isPrimary = !forcePeer && isPrimaryPrediction(series, viewMode);
+        tk.glucodata.chart.PredictionBand band = predictionBand(series);
+        boolean drawBand = !forcePeer && (isPrimary || band.isAnchored());
         int tint = forcePeer
                 ? lineColor
                 : predictionTint(series, viewMode, hasCalibration, lineColor, lineColorSecondary, lineColorTertiary);
@@ -852,11 +888,11 @@ public class NotificationChartDrawer {
             }
             lineSamples.add(lineSample);
 
-            if (isPrimary) {
-                float uncertainty = predictionUncertainty(point, isMmol);
+            if (drawBand) {
+                GlucoseUncertainty bounds = band.bounds(point.value, point.confidence, isMmol);
                 PointF upper = predictionPointToOffset(
                         point.timestamp,
-                        point.value + uncertainty,
+                        bounds.getUpper(),
                         startTime,
                         chartDuration,
                         chartLeft,
@@ -867,7 +903,7 @@ public class NotificationChartDrawer {
                         yRange);
                 PointF lower = predictionPointToOffset(
                         point.timestamp,
-                        point.value - uncertainty,
+                        bounds.getLower(),
                         startTime,
                         chartDuration,
                         chartLeft,
@@ -886,7 +922,7 @@ public class NotificationChartDrawer {
             return;
         }
 
-        if (isPrimary && upperSamples.size() >= 2 && lowerSamples.size() >= 2) {
+        if (drawBand && upperSamples.size() >= 2 && lowerSamples.size() >= 2) {
             Path bandPath = new Path();
             addSmoothedPredictionPoints(bandPath, upperSamples, true);
             addSmoothedPredictionPoints(bandPath, lowerSamples, false);
@@ -894,7 +930,16 @@ public class NotificationChartDrawer {
 
             Paint bandPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
             bandPaint.setStyle(Paint.Style.FILL);
-            bandPaint.setColor(withAlpha(tint, 0.055f));
+            bandPaint.setColor(withAlpha(tint, tk.glucodata.chart.UncertaintyBands.FORECAST_ALPHA));
+            if (band.isAnchored()) {
+                // The shader carries alpha; Paint alpha would multiply it again.
+                bandPaint.setAlpha(255);
+                float anchorX = chartLeft + ((band.getStartTimestamp() - startTime) / (float) chartDuration) * chartWidth;
+                float fadeX = anchorX + (tk.glucodata.chart.UncertaintyBands.FORECAST_FADE_MS / (float) chartDuration) * chartWidth;
+                bandPaint.setShader(new LinearGradient(anchorX, 0f, fadeX, 0f,
+                        withAlpha(tint, tk.glucodata.chart.UncertaintyBands.FILL_ALPHA),
+                        withAlpha(tint, tk.glucodata.chart.UncertaintyBands.FORECAST_ALPHA), Shader.TileMode.CLAMP));
+            }
             canvas.drawPath(bandPath, bandPaint);
         }
 
@@ -950,6 +995,59 @@ public class NotificationChartDrawer {
             return secondary;
         }
         return secondary;
+    }
+
+    /** Exact stored bounds, with the same missing-interval and sensor-gap rule as Compose. */
+    static void drawUncertaintyRibbon(Canvas canvas, List<tk.glucodata.chart.ChartPointModel> points,
+            long startTime, long duration, float left, float bottom, float width, float height,
+            float minY, float yRange, int color) {
+        for (List<tk.glucodata.chart.ChartPointModel> run : tk.glucodata.chart.UncertaintyBands.runs(points)) {
+            Path fill = new Path();
+            Path upper = new Path();
+            Path lower = new Path();
+            float maxHeight = 0f;
+            for (int i = 0; i < run.size(); i++) {
+                tk.glucodata.chart.ChartPointModel point = run.get(i);
+                PointF high = predictionPointToOffset(point.getTimestamp(), point.getUncertainty().getUpper(),
+                        startTime, duration, left, bottom, width, height, minY, yRange);
+                PointF low = predictionPointToOffset(point.getTimestamp(), point.getUncertainty().getLower(),
+                        startTime, duration, left, bottom, width, height, minY, yRange);
+                if (high == null || low == null) continue;
+                if (i == 0) { fill.moveTo(high.x, high.y); upper.moveTo(high.x, high.y); lower.moveTo(low.x, low.y); }
+                else { fill.lineTo(high.x, high.y); upper.lineTo(high.x, high.y); lower.lineTo(low.x, low.y); }
+                maxHeight = Math.max(maxHeight, low.y - high.y);
+            }
+            if (maxHeight < 1.2f) continue;
+            for (int i = run.size() - 1; i >= 0; i--) {
+                tk.glucodata.chart.ChartPointModel point = run.get(i);
+                PointF low = predictionPointToOffset(point.getTimestamp(), point.getUncertainty().getLower(),
+                        startTime, duration, left, bottom, width, height, minY, yRange);
+                if (low != null) fill.lineTo(low.x, low.y);
+            }
+            fill.close();
+            Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+            paint.setColor(withAlpha(color, tk.glucodata.chart.UncertaintyBands.FILL_ALPHA));
+            canvas.drawPath(fill, paint);
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(1.5f);
+            paint.setColor(withAlpha(color, tk.glucodata.chart.UncertaintyBands.EDGE_ALPHA));
+            canvas.drawPath(upper, paint);
+            canvas.drawPath(lower, paint);
+        }
+    }
+
+    private static List<tk.glucodata.chart.ChartPointModel> legacyRibbonPoints(List<GlucosePoint> points,
+            int viewMode, boolean hasCalibration, String sensorId) {
+        if (viewMode == 1) return Collections.emptyList();
+        ArrayList<tk.glucodata.chart.ChartPointModel> out = new ArrayList<>();
+        for (GlucosePoint point : points) {
+            boolean autoMain = viewMode == 0 || viewMode == 2;
+            float center = autoMain && hasCalibration ? resolveCalibratedValue(point, false, sensorId) : point.value;
+            GlucoseUncertainty interval = point.uncertainty != null ? point.uncertainty.shifted(center - point.value) : null;
+            out.add(new tk.glucodata.chart.ChartPointModel(point.timestamp, center, point.sensorSerial,
+                    tk.glucodata.chart.ChartLook.MAIN, interval));
+        }
+        return out;
     }
 
     /**
@@ -1069,14 +1167,30 @@ public class NotificationChartDrawer {
             GlucosePoint p,
             boolean isRawMode,
             String calibrationSensorId) {
-        float sealed = p.sealedDisplayValue;
-        if (!Float.isNaN(sealed) && sealed > 0.1f
-                && tk.glucodata.chart.HistoryChartModelBuilder.INSTANCE.recordAppliesToLane(p.sealedDisplayViewMode, isRawMode)) {
-            return sealed;
-        }
+        Float sealed = tk.glucodata.chart.HistoryChartModelBuilder.INSTANCE.recordedMainValue(p);
+        if (sealed != null) return sealed;
         float baseVal = isRawMode ? p.rawValue : p.value;
         if (baseVal <= 0f) return 0f;
         return CalibrationAccess.getCalibratedValue(baseVal, p.timestamp, isRawMode, false, calibrationSensorId);
+    }
+
+    /**
+     * Whether a peer's line is still running, and so has a forecast to extend it.
+     * A series whose newest point is further behind than the chart would bridge is
+     * not producing readings; extrapolating it would project a curve out of the
+     * middle of the chart. The dashboard applies the same test to its peers.
+     */
+    static boolean peerPredictionEligible(PeerSeries series, long nowMs) {
+        if (series == null || series.points == null || series.points.size() < 2) {
+            return false;
+        }
+        long newest = 0L;
+        for (GlucosePoint point : series.points) {
+            if (point != null && point.timestamp > newest) {
+                newest = point.timestamp;
+            }
+        }
+        return newest > 0L && nowMs - newest <= GlucoseChartGap.THRESHOLD_MS;
     }
 
     private static List<NotificationPredictionSeries> resolvePredictionOverlay(
@@ -1360,47 +1474,36 @@ public class NotificationChartDrawer {
             }
         }
 
-        // Parse up to 3 parts: "Primary / Secondary · Tertiary" (hero card format)
+        // Parse up to 3 parts: "Primary · Secondary · Tertiary" (hero card format)
         String part1 = text;
-        String part2 = "";
-        String part3 = "";
-
-        // First split by " / " for primary vs rest
+        String part2 = null;
+        String part3 = null;
         if (text.contains(" · ")) {
             String[] mainSplit = text.split(" · ", 2);
             part1 = mainSplit[0];
             String rest = mainSplit.length > 1 ? mainSplit[1] : "";
-
-            // Then split rest by " · " for secondary vs tertiary
             if (rest.contains(" · ")) {
                 String[] subSplit = rest.split(" · ", 2);
-                part2 = " · " + subSplit[0];
-                part3 = " · " + subSplit[1];
+                part2 = subSplit[0];
+                part3 = subSplit[1];
             } else {
-                part2 = " · " + rest;
+                part2 = rest;
             }
         }
 
         // Measure Part 1 (Primary - full size)
         float width1 = paint.measureText(part1);
 
-        // Part 2 (Secondary - 0.7x size, gray)
+        // Part 2 (Secondary - 0.7x size, gray) and Part 3 (Tertiary - 0.6x size), each
+        // led by a drawn separator dot like the dashboard hero's.
         Paint paint2 = new Paint(paint);
-        float width2 = 0;
-        if (!part2.isEmpty()) {
-            paint2.setTextSize(textSize * 0.7f);
-            width2 = paint2.measureText(part2);
-        }
-
-        // Part 3 (Tertiary - 0.6x size, lighter gray)
+        paint2.setTextSize(textSize * 0.7f);
+        float width2 = part2 == null ? 0f : separatorWidth(paint2.getTextSize(), fontWeight) + paint2.measureText(part2);
         Paint paint3 = new Paint(paint);
-        float width3 = 0;
-        if (!part3.isEmpty()) {
-            paint3.setTextSize(textSize * 0.6f);
-            width3 = paint3.measureText(part3);
-        }
+        paint3.setTextSize(textSize * 0.6f);
+        float width3 = part3 == null ? 0f : separatorWidth(paint3.getTextSize(), fontWeight) + paint3.measureText(part3);
 
-        int totalWidth = (int) (width1 + width2 + width3 + 1);
+        int totalWidth = (int) Math.ceil(width1 + width2 + width3 + 1);
         int height = (int) (28 * density * fontSizeScale);
 
         if (totalWidth <= 0)
@@ -1421,20 +1524,50 @@ public class NotificationChartDrawer {
         canvas.drawText(part1, currentX, y, paint);
         currentX += width1;
 
-        // Draw Part 2 (Secondary)
-        if (!part2.isEmpty()) {
+        if (part2 != null) {
             paint2.setColor(secondaryColor);
-            canvas.drawText(part2, currentX, y, paint2);
-            currentX += width2;
+            currentX = drawSeparatedValue(canvas, part2, currentX, y, paint2, fontWeight);
         }
-
-        // Draw Part 3 (Tertiary)
-        if (!part3.isEmpty()) {
+        if (part3 != null) {
             paint3.setColor(tertiaryColor);
-            canvas.drawText(part3, currentX, y, paint3);
+            drawSeparatedValue(canvas, part3, currentX, y, paint3, fontWeight);
         }
 
         return bitmap;
+    }
+
+    // Separator dot, in em of the value it introduces. Sized to the dashboard as it
+    // looks on screen: about two digit strokes wide (0.16 em at weight 400; the
+    // hero's 0.24 em is of a smaller box), centred on the digits, a half-em gap
+    // each side. Heavier weights get a proportionally heavier dot.
+    private static final float SEPARATOR_DOT_EM = 0.16f;
+    private static final float SEPARATOR_CENTER_EM = 0.35f;
+    private static final float SEPARATOR_GAP_EM = 0.5f;
+    // The hero's dot is 0.72 alpha beside a 0.8 alpha value: a step quieter than the digits.
+    private static final float SEPARATOR_ALPHA = 0.85f;
+
+    private static float separatorDotEm(int fontWeight) {
+        float weight = Math.max(300, Math.min(700, fontWeight));
+        return SEPARATOR_DOT_EM * Math.max(1f, weight / 400f);
+    }
+
+    private static float separatorWidth(float size, int fontWeight) {
+        return size * (SEPARATOR_GAP_EM * 2f + separatorDotEm(fontWeight));
+    }
+
+    /** Draws "gap dot gap value" at x in paint's size and colour; returns the end x. */
+    private static float drawSeparatedValue(Canvas canvas, String value, float x, float baseline, Paint paint,
+            int fontWeight) {
+        float size = paint.getTextSize();
+        float diameter = size * separatorDotEm(fontWeight);
+        float centerX = x + size * SEPARATOR_GAP_EM + diameter / 2f;
+        int alpha = paint.getAlpha();
+        paint.setAlpha(Math.round(alpha * SEPARATOR_ALPHA));
+        canvas.drawCircle(centerX, baseline - size * SEPARATOR_CENTER_EM, diameter / 2f, paint);
+        paint.setAlpha(alpha);
+        float valueX = x + separatorWidth(size, fontWeight);
+        canvas.drawText(value, valueX, baseline, paint);
+        return valueX + paint.measureText(value);
     }
 
     public static Bitmap drawMultiGlucoseText(
@@ -1565,14 +1698,16 @@ public class NotificationChartDrawer {
 
         float layoutDensity = density * 2.0f;
         int gap = Math.max(1, (int) (8f * layoutDensity * fontSizeScale));
-        int arrowGap = Math.max(1, (int) (2.5f * layoutDensity * fontSizeScale));
+        // Gaps are measured up front: each bitmap is recycled once drawn.
+        int[] gaps = new int[bitmaps.size()];
         int totalWidth = 0;
         int maxHeight = 1;
         for (int i = 0; i < bitmaps.size(); i++) {
             Bitmap bitmap = bitmaps.get(i);
             totalWidth += bitmap.getWidth();
             if (i > 0) {
-                totalWidth += isArrow.get(i) ? arrowGap : gap;
+                gaps[i] = isArrow.get(i) ? arrowGap(bitmaps.get(i - 1)) : gap;
+                totalWidth += gaps[i];
             }
             maxHeight = Math.max(maxHeight, bitmap.getHeight());
         }
@@ -1582,7 +1717,7 @@ public class NotificationChartDrawer {
         for (int i = 0; i < bitmaps.size(); i++) {
             Bitmap bitmap = bitmaps.get(i);
             if (i > 0) {
-                x += isArrow.get(i) ? arrowGap : gap;
+                x += gaps[i];
             }
             float y = (maxHeight - bitmap.getHeight()) / 2.0f;
             canvas.drawBitmap(bitmap, x, y, null);
@@ -1592,6 +1727,14 @@ public class NotificationChartDrawer {
             }
         }
         return output;
+    }
+
+    /** Space before a trend arrow: a fraction of the value it follows, so it grows with the text. */
+    public static final float ARROW_GAP_EM = 0.3f;
+
+    /** Arrow gap for a value bitmap from drawGlucoseText (22 units of text in a 28-unit-high bitmap). */
+    private static int arrowGap(Bitmap valueBitmap) {
+        return Math.max(1, Math.round(valueBitmap.getHeight() * 22f / 28f * ARROW_GAP_EM));
     }
 
     /**
@@ -1718,8 +1861,9 @@ public class NotificationChartDrawer {
      * Draws from a resolved model. The primary line and every peer come from
      * {@code model} — values already decided, main/secondary look already
      * decided per minute — and this painter paints what it is handed. The raw
-     * {@code data} and {@code peerSeries} are still used for the axis, the
-     * source lanes behind a calibration, and the prediction overlay.
+     * {@code data} and {@code peerSeries} still feed the prediction overlay
+     * (each peer with its own calibration state); the axis is bounded by what
+     * is drawn, so a calibrated series' uncalibrated source never sizes it.
      */
     public static Bitmap drawChartWithPrediction(Context context, List<GlucosePoint> data, int widthHint, int heightHint,
             boolean isMmol, int viewMode, boolean showTargetRange, boolean hasCalibration, boolean compactMode,
@@ -1761,6 +1905,7 @@ public class NotificationChartDrawer {
         // When a resolved model drives the primary line, the auto/raw lanes are
         // only ever the source lanes behind a calibration. Without one they
         // would be the main line, and the model already is.
+        final boolean ribbonEnabled = tk.glucodata.chart.UncertaintyBands.isEnabled(context);
         final boolean modelDrivesPrimary = model != null && model.getPrimary() != null && !model.getPrimary().isEmpty();
         final boolean modelDrivesPeers = model != null && !model.getPeers().isEmpty();
         sTrafficLineColors = context.getSharedPreferences("tk.glucodata_preferences", Context.MODE_PRIVATE)
@@ -1809,10 +1954,11 @@ public class NotificationChartDrawer {
         long startTime = now - duration;
 
         int smoothingMinutes = DataSmoothing.graphSmoothingMinutes(context);
+        int collapseMinutes = DataSmoothing.graphCollapseMinutes(context);
         List<GlucosePoint> renderSource = DataSmoothing.smoothNativePoints(
                 data,
                 smoothingMinutes,
-                smoothingMinutes > 0 && DataSmoothing.collapseChunks(context)
+                collapseMinutes
         );
 
         // Filter data to visible range
@@ -1841,7 +1987,7 @@ public class NotificationChartDrawer {
                 List<GlucosePoint> renderPeer = DataSmoothing.smoothNativePoints(
                         series.points,
                         smoothingMinutes,
-                        smoothingMinutes > 0 && DataSmoothing.collapseChunks(context));
+                        collapseMinutes);
                 ArrayList<GlucosePoint> visiblePeerPoints = new ArrayList<>();
                 if (renderPeer != null) {
                     for (GlucosePoint p : renderPeer) {
@@ -1855,7 +2001,8 @@ public class NotificationChartDrawer {
                             series.sensorId,
                             series.viewMode,
                             series.color,
-                            visiblePeerPoints));
+                            visiblePeerPoints,
+                            series.hasCalibration));
                 }
             }
         }
@@ -1941,16 +2088,20 @@ public class NotificationChartDrawer {
                 : Collections.emptyList();
         // Peer prediction overlays — one per peer series, so the simulation
         // extends every drawn line (matching the dashboard), not just the primary.
+        // Each peer is forecast with its own calibration state: a calibrated peer
+        // is drawn at its calibrated value, and the forecast that continues that
+        // line is the CALIBRATED one. Passing a blanket "uncalibrated" here threw
+        // that forecast away, so a calibrated secondary sensor had no prediction.
         java.util.List<List<NotificationPredictionSeries>> peerPredictionSeries = new ArrayList<>();
         if (showPredictionOverlay && peerSeries != null) {
             for (PeerSeries ps : peerSeries) {
-                if (ps == null || ps.points == null || ps.points.size() < 2) {
+                if (!peerPredictionEligible(ps, now)) {
                     peerPredictionSeries.add(Collections.emptyList());
                     continue;
                 }
                 peerPredictionSeries.add(resolvePredictionOverlay(
-                        context, ps.points, isMmol, ps.viewMode, false, ps.sensorId, targetLow, targetHigh,
-                        predictionBatch));
+                        context, ps.points, isMmol, ps.viewMode, ps.hasCalibration, ps.sensorId,
+                        targetLow, targetHigh, predictionBatch));
             }
         }
 
@@ -2015,7 +2166,9 @@ public class NotificationChartDrawer {
                 visibleSeriesPoints.add(validSeriesPoints.get(index));
             }
             if (visibleSeriesPoints.size() >= 2) {
-                visiblePredictionSeries.add(new NotificationPredictionSeries(series.kind, visibleSeriesPoints));
+                visiblePredictionSeries.add(new NotificationPredictionSeries(series.kind, visibleSeriesPoints,
+                        anchorPredictionBand(series, modelDrivesPrimary ? model.getPrimary() : null,
+                                renderSource, viewMode, hasCalibration, calibrationSensorId, ribbonEnabled)));
             }
         }
 
@@ -2038,7 +2191,11 @@ public class NotificationChartDrawer {
                 maxY = Math.max(maxY, p.rawValue);
             }
         }
-        for (PeerSeries series : visiblePeerSeries) {
+        // The stored peer values only bound the chart when they are what gets drawn.
+        // With a model the peer lines are the model's (below), and a calibrated
+        // peer's stored value is its uncalibrated source — counting it stretched the
+        // axis to a level no line reaches.
+        if (!modelDrivesPeers) for (PeerSeries series : visiblePeerSeries) {
             boolean peerAuto = showsAuto(series.viewMode);
             boolean peerRaw = showsRaw(series.viewMode);
             for (GlucosePoint p : series.points) {
@@ -2052,13 +2209,32 @@ public class NotificationChartDrawer {
                 }
             }
         }
+        // Peer forecasts are drawn as plain lines (no band), so their values bound
+        // the chart the way the dashboard's do.
+        for (List<NotificationPredictionSeries> peerList : peerPredictionSeries) {
+            for (NotificationPredictionSeries series : peerList) {
+                if (series == null || series.points == null) continue;
+                for (NotificationPredictionPoint point : series.points) {
+                    if (point == null || point.timestamp < startTime || point.timestamp > chartEndTime) continue;
+                    if (!Float.isFinite(point.value) || point.value <= 0.1f) continue;
+                    minY = Math.min(minY, point.value);
+                    maxY = Math.max(maxY, point.value);
+                }
+            }
+        }
         for (NotificationPredictionSeries series : visiblePredictionSeries) {
             boolean primaryPrediction = isPrimaryPrediction(series, viewMode);
             for (NotificationPredictionPoint point : series.points) {
                 if (point.value > 0) {
-                    float uncertainty = primaryPrediction ? predictionUncertainty(point, isMmol) : 0f;
-                    minY = Math.min(minY, point.value - uncertainty);
-                    maxY = Math.max(maxY, point.value + uncertainty);
+                    tk.glucodata.chart.PredictionBand band = predictionBand(series);
+                    if (primaryPrediction || band.isAnchored()) {
+                        GlucoseUncertainty bounds = band.bounds(point.value, point.confidence, isMmol);
+                        minY = Math.min(minY, bounds.getLower());
+                        maxY = Math.max(maxY, bounds.getUpper());
+                    } else {
+                        minY = Math.min(minY, point.value);
+                        maxY = Math.max(maxY, point.value);
+                    }
                 }
             }
         }
@@ -2073,6 +2249,10 @@ public class NotificationChartDrawer {
                         if (p.getTimestamp() < startTime || p.getValue() <= 0.1f) continue;
                         minY = Math.min(minY, p.getValue());
                         maxY = Math.max(maxY, p.getValue());
+                        if (ribbonEnabled && p.getUncertainty() != null && p.getUncertainty().isUsable()) {
+                            minY = Math.min(minY, p.getUncertainty().getLower());
+                            maxY = Math.max(maxY, p.getUncertainty().getUpper());
+                        }
                     }
                 }
             }
@@ -2082,6 +2262,15 @@ public class NotificationChartDrawer {
                 if (calVal > 0.1f) {
                     minY = Math.min(minY, calVal);
                     maxY = Math.max(maxY, calVal);
+                }
+            }
+        }
+
+        if (ribbonEnabled && !modelDrivesPrimary) {
+            for (tk.glucodata.chart.ChartPointModel point : legacyRibbonPoints(visibleRenderPoints, viewMode, hasCalibration, calibrationSensorId)) {
+                if (point.getUncertainty() != null && point.getUncertainty().isUsable()) {
+                    minY = Math.min(minY, point.getUncertainty().getLower());
+                    maxY = Math.max(maxY, point.getUncertainty().getUpper());
                 }
             }
         }
@@ -2265,6 +2454,29 @@ public class NotificationChartDrawer {
             }
 
             cal.add(Calendar.HOUR_OF_DAY, 1);
+        }
+
+        if (ribbonEnabled) {
+            canvas.save();
+            canvas.clipRect(chartLeft, chartTop, chartRight, chartBottom);
+            if (model != null) {
+                for (tk.glucodata.chart.ChartSeriesModel series : model.getSeries()) {
+                    int tint = series.isPrimary() ? lineColor : series.getColorArgb();
+                    ArrayList<tk.glucodata.chart.ChartRun> runs = new ArrayList<>(series.getRuns());
+                    for (tk.glucodata.chart.ChartLane lane : series.getSecondaryLanes()) {
+                        if (lane.getKind() == tk.glucodata.chart.ChartLaneKind.AUTO) runs.addAll(lane.getRuns());
+                    }
+                    for (tk.glucodata.chart.ChartRun run : runs) drawUncertaintyRibbon(canvas, run.getPoints(),
+                            startTime, chartDuration, chartLeft, chartBottom, chartWidth, chartHeight, minY, yRange, tint);
+                }
+            }
+            if (!modelDrivesPrimary) drawUncertaintyRibbon(canvas,
+                    legacyRibbonPoints(visibleRenderPoints, viewMode, hasCalibration, calibrationSensorId),
+                    startTime, chartDuration, chartLeft, chartBottom, chartWidth, chartHeight, minY, yRange, lineColor);
+            if (!modelDrivesPeers) for (PeerSeries peer : visiblePeerSeries) drawUncertaintyRibbon(canvas,
+                    legacyRibbonPoints(peer.points, peer.viewMode, false, peer.sensorId),
+                    startTime, chartDuration, chartLeft, chartBottom, chartWidth, chartHeight, minY, yRange, peer.color);
+            canvas.restore();
         }
 
         if (modelDrivesPeers) {
@@ -2577,7 +2789,7 @@ public class NotificationChartDrawer {
                         series,
                         isMmol,
                         peerSeries.get(peerIdx).viewMode,
-                        false,
+                        peerSeries.get(peerIdx).hasCalibration,
                         peerColor,
                         peerColor,
                         peerColor,

@@ -57,7 +57,7 @@ class CgmHistoryProvenanceTest {
         val actual = repo.prepareCgmReadings(serial, listOf(revised)).single()
         assertEquals(110f, actual.valueMgdl); assertNotNull(actual.binding)
         assertTrue(repo.storeReadingsReplacingSensorBuckets(serial, listOf(CgmHistoryProvenance.row(serial, actual)), 60_000,
-            setOf(actual.binding!!.sampleId)))
+            authorizedCgmRevisions = setOf(actual.binding!!.sampleId)))
         val after = db.historyDao().getLatestReadingForSensor(serial)!!
         assertEquals(before.id, after.id); assertEquals(before.timestamp, after.timestamp)
         assertEquals(before.firstStoredAt, after.firstStoredAt); assertEquals(110f, after.value)
@@ -83,7 +83,7 @@ class CgmHistoryProvenanceTest {
         repo.storeReadingsReplacingSensorBuckets(serial, listOf(row(time, 250f)), 60_000)
         assertEquals(original, db.historyDao().getLatestReadingForSensor(serial))
         val foreign = CgmHistoryProvenance.row(serial, first).copy(value = 300f, wearSessionId = "different-wear")
-        repo.storeReadingsReplacingSensorBuckets(serial, listOf(foreign), 60_000, setOf(first.binding!!.sampleId))
+        repo.storeReadingsReplacingSensorBuckets(serial, listOf(foreign), 60_000, authorizedCgmRevisions = setOf(first.binding!!.sampleId))
         assertEquals(original, db.historyDao().getLatestReadingForSensor(serial))
     }
 
@@ -96,7 +96,7 @@ class CgmHistoryProvenanceTest {
         val prepared = repo.prepareCgmReadings(serial, listOf(incoming)).single()
         assertEquals(aligned, prepared.timestampMs); assertEquals(before.value, prepared.valueMgdl)
         repo.storeReadingsReplacingSensorBuckets(serial, listOf(CgmHistoryProvenance.row(serial, incoming)), 60_000,
-            setOf(incoming.binding!!.sampleId))
+            authorizedCgmRevisions = setOf(incoming.binding!!.sampleId))
         assertEquals(before, db.historyDao().getLatestReadingForSensor(serial))
         assertEquals(1, db.historyDao().getCount())
     }
@@ -109,7 +109,7 @@ class CgmHistoryProvenanceTest {
         val revised = evidence(store, "ANY:AA:BB:CC:DD:EE:FF", time, rewrite = true)
         val actual = repo.prepareCgmReadings("ANY:AA:BB:CC:DD:EE:FF", listOf(revised))
         repo.storeReadingsReplacingSensorBuckets("ANY:AA:BB:CC:DD:EE:FF", actual.map { CgmHistoryProvenance.row("ANY:AA:BB:CC:DD:EE:FF", it) }, 60_000,
-            setOf(revised.binding!!.sampleId))
+            authorizedCgmRevisions = setOf(revised.binding!!.sampleId))
         val after = db.historyDao().getReadingsBetween(oldTime, time)
         assertEquals(before.filter { it.timestamp == oldTime || it.sensorSerial == "SIBI:P225043XYZ" },
             after.filter { it.timestamp == oldTime || it.sensorSerial == "SIBI:P225043XYZ" })

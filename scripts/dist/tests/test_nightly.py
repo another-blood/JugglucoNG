@@ -50,6 +50,25 @@ class Selection(unittest.TestCase):
         self.assertIn('unchanged', result[3])
         self.assertEqual(api.call_count, 1)
 
+    def test_dispatched_main_ci_is_valid_but_pr_ci_never_is(self):
+        for event, accepted in [('workflow_dispatch', True), ('pull_request', False)]:
+            runs = ci()
+            runs['workflow_runs'][0]['event'] = event
+            result, api = self.decision([], [[], runs])
+            self.assertEqual(result[0], accepted)
+            self.assertIn('branch=main', api.call_args.args[0])
+
+    def test_latest_matching_run_controls_eligibility_despite_older_success(self):
+        success = ci()['workflow_runs'][0]
+        unrelated = [dict(success, event='pull_request'), dict(success, head_sha=OLD_SHA),
+                     dict(success, head_branch='feature')]
+        for status, conclusion, accepted in [('completed', 'failure', False), ('completed', 'cancelled', False),
+                                             ('in_progress', None, False), ('completed', 'success', True)]:
+            newest = dict(success, status=status, conclusion=conclusion, event='workflow_dispatch')
+            with self.subTest(status=status, conclusion=conclusion):
+                result, _ = self.decision([], [[], {'workflow_runs': unrelated + [newest, success]}])
+                self.assertEqual(result[0], accepted)
+
     def test_new_changes_build_and_behind_or_divergent_history_does_not(self):
         ref = {'object': {'sha': OLD_SHA, 'type': 'commit'}}
         result, _ = self.decision([release()], [ref, {'status': 'ahead'}, [], ci()])
@@ -138,7 +157,7 @@ class Publication(unittest.TestCase):
             nightly.publish(tag)
         helper.publish_assets.assert_not_called()
 
-    def test_keep_seven_deletes_only_owned_published_nightlies_and_protects_pinned_baseline(self):
+    def test_keep_three_deletes_only_owned_published_nightlies_and_protects_pinned_baseline(self):
         items = [release(day=date(2026, 10, d)) for d in range(1, 11)]
         items += [release(tag_name='1.2.3-Alpha'), release(body='other automation'), release(draft=True)]
         pinned = f'https://github.com/{nightly.REPO}/releases/download/{items[0]["tag_name"]}/source.apk'
@@ -147,7 +166,7 @@ class Publication(unittest.TestCase):
              patch.object(nightly.subprocess, 'run') as run:
             nightly.prune(items)
         deleted = [call.args[0][3] for call in run.call_args_list]
-        self.assertEqual(set(deleted), {items[1]['tag_name'], items[2]['tag_name']})
+        self.assertEqual(set(deleted), {items[i]['tag_name'] for i in range(1, 7)})
         self.assertTrue(all('--cleanup-tag' in call.args[0] for call in run.call_args_list))
 
 

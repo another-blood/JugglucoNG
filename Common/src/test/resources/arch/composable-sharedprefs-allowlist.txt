@@ -3,13 +3,11 @@
 #
 # This list may only shrink: a new file added to it, or a stale line for one already fixed, fails
 # the build (ArchitectureGateTests.composablesDoNotGrowInDirectSharedPreferencesUse).
-src/mobile/java/tk/glucodata/ui/AlarmScreen.kt
 src/mobile/java/tk/glucodata/ui/CgmReadiness.kt
 src/mobile/java/tk/glucodata/ui/DashboardChart.kt
 src/mobile/java/tk/glucodata/ui/DashboardScreen.kt
 src/mobile/java/tk/glucodata/ui/DebugSettingsScreen.kt
 src/mobile/java/tk/glucodata/ui/DisplaySettingsScreens.kt
-src/mobile/java/tk/glucodata/ui/ExpressiveSettingsScreen.kt
 src/mobile/java/tk/glucodata/ui/InsulinPenSettingsScreen.kt
 src/mobile/java/tk/glucodata/ui/SensorScreen.kt
 src/mobile/java/tk/glucodata/ui/alerts/AlertSettingsScreen.kt

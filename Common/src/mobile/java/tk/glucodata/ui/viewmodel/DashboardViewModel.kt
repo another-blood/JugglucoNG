@@ -1,4 +1,5 @@
 package tk.glucodata.ui.viewmodel
+import tk.glucodata.ManagedCurrentSensor
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -31,13 +32,14 @@ import tk.glucodata.DataSmoothing
 import tk.glucodata.MultiSensorSelection
 import tk.glucodata.Notify
 import tk.glucodata.SensorBluetooth
-import tk.glucodata.ManagedCurrentSensor
 import tk.glucodata.SensorIdentity
 import tk.glucodata.data.GlucoseRepository
 import tk.glucodata.data.HistorySync
 import tk.glucodata.data.journal.AapsJournalImport
+import tk.glucodata.data.journal.JournalDashboardVisibility
 import tk.glucodata.data.journal.JournalEntry
 import tk.glucodata.data.journal.JournalEntryInput
+import tk.glucodata.data.journal.JournalEntryType
 import tk.glucodata.data.journal.JournalFood
 import tk.glucodata.data.journal.JournalFoodInput
 import tk.glucodata.data.journal.JournalInsulinPreset
@@ -47,6 +49,8 @@ import tk.glucodata.data.prediction.DoseTarget
 import tk.glucodata.data.prediction.PredictionModelProfile
 import tk.glucodata.data.prediction.PredictionModelProfileStore
 import tk.glucodata.data.prediction.StateDoseHintCalculator
+import tk.glucodata.ui.PeerCurrentReading
+import tk.glucodata.ui.SecondarySensorDisplay
 import tk.glucodata.ui.GlucosePoint
 import tk.glucodata.ui.util.inDisplayUnit
 import tk.glucodata.data.journal.JournalRepository
@@ -151,15 +155,6 @@ class DashboardViewModel(
         }
     }
 
-    /** Latest displayable reading of a peer (non-primary) selected sensor. */
-    data class PeerCurrentReading(
-        val sensorId: String,
-        val primaryStr: String,
-        val secondaryStr: String?,
-        val rate: Float,
-        val timeMillis: Long
-    )
-
     private companion object {
         const val TARGET_RANGE_DEFAULTS_MIGRATION_KEY = "target_range_defaults_v2"
         const val UI_RECOVERY_SYNC_MIN_INTERVAL_MS = 30_000L
@@ -185,8 +180,10 @@ class DashboardViewModel(
         const val DASHBOARD_PEER_HISTORY_WINDOW_MS = 72L * 60L * 60L * 1000L
         const val JOURNAL_DOSE_CALCULATOR_KEY = "dashboard_journal_dose_calculator_enabled"
         const val JOURNAL_NAVIGATION_TAB_KEY = "dashboard_journal_navigation_tab_enabled"
+        const val SENSOR_SETUP_SKIPPED_KEY = "dashboard_sensor_setup_skipped"
         const val JOURNAL_FOOD_MACROS_KEY = "dashboard_journal_food_macros_enabled"
         const val JOURNAL_FOOD_LIBRARY_KEY = "dashboard_journal_food_library_enabled"
+        const val JOURNAL_FOOD_ONLINE_KEY = "dashboard_journal_food_online_enabled"
         const val JOURNAL_EIOB_DISPLAY_KEY = "dashboard_journal_eiob_display_enabled"
         const val JOURNAL_QUICKADD_ALWAYS_NOW_KEY = "dashboard_journal_quickadd_always_now"
         const val JOURNAL_DASHBOARD_QUICKADD_KEY = "dashboard_journal_quickadd_button"
@@ -277,8 +274,14 @@ class DashboardViewModel(
     private val _glucodataBroadcastEnabled = MutableStateFlow(false)
     val glucodataBroadcastEnabled = _glucodataBroadcastEnabled.asStateFlow()
 
+    private val _xdripFollowerEnabled = MutableStateFlow(false)
+    val xdripFollowerEnabled = _xdripFollowerEnabled.asStateFlow()
+
     private val _broadcastComputedTrend = MutableStateFlow(false)
     val broadcastComputedTrend = _broadcastComputedTrend.asStateFlow()
+
+    private val _xdripReportAsLibre2 = MutableStateFlow(false)
+    val xdripReportAsLibre2 = _xdripReportAsLibre2.asStateFlow()
 
     /**
      * The chart's line: every sensor that covers the visible window, merged.
@@ -416,14 +419,11 @@ class DashboardViewModel(
     private val _chartSmoothingMinutes = MutableStateFlow(0)
     val chartSmoothingMinutes = _chartSmoothingMinutes.asStateFlow()
 
-    private val _dataSmoothingGraphOnly = MutableStateFlow(true)
-    val dataSmoothingGraphOnly = _dataSmoothingGraphOnly.asStateFlow()
+    private val _dataSmoothingTargets = MutableStateFlow(DataSmoothing.Targets.ALL)
+    val dataSmoothingTargets = _dataSmoothingTargets.asStateFlow()
 
-    private val _dataSmoothingCollapseChunks = MutableStateFlow(false)
-    val dataSmoothingCollapseChunks = _dataSmoothingCollapseChunks.asStateFlow()
-
-    private val _dataSmoothingExchangeOnly = MutableStateFlow(false)
-    val dataSmoothingExchangeOnly = _dataSmoothingExchangeOnly.asStateFlow()
+    private val _dataSmoothingCausal = MutableStateFlow(false)
+    val dataSmoothingCausal = _dataSmoothingCausal.asStateFlow()
 
     private val _previewWindowMode = MutableStateFlow(0)
     val previewWindowMode = _previewWindowMode.asStateFlow()
@@ -433,6 +433,18 @@ class DashboardViewModel(
 
     private val _journalNavigationTabEnabled = MutableStateFlow(false)
     val journalNavigationTabEnabled = _journalNavigationTabEnabled.asStateFlow()
+
+    // Read here rather than with the other settings: the first frame decides between the
+    // first-run screen and the dashboard, so a later read would flash the wrong one.
+    private val _sensorSetupSkipped = MutableStateFlow(
+        tk.glucodata.Applic.app
+            .getSharedPreferences("tk.glucodata_preferences", android.content.Context.MODE_PRIVATE)
+            .getBoolean(SENSOR_SETUP_SKIPPED_KEY, false)
+    )
+    val sensorSetupSkipped = _sensorSetupSkipped.asStateFlow()
+
+    private val _journalDashboardHiddenTypes = MutableStateFlow<Set<JournalEntryType>>(emptySet())
+    val journalDashboardHiddenTypes = _journalDashboardHiddenTypes.asStateFlow()
 
     private val _journalDoseCalculatorEnabled = MutableStateFlow(false)
     val journalDoseCalculatorEnabled = _journalDoseCalculatorEnabled.asStateFlow()
@@ -466,6 +478,10 @@ class DashboardViewModel(
 
     private val _journalFoodLibraryEnabled = MutableStateFlow(true)
     val journalFoodLibraryEnabled = _journalFoodLibraryEnabled.asStateFlow()
+
+    /** Whether the food search offers Open Food Facts and the barcode scanner. */
+    private val _journalFoodOnlineEnabled = MutableStateFlow(true)
+    val journalFoodOnlineEnabled = _journalFoodOnlineEnabled.asStateFlow()
 
     private val _journalEiobDisplayEnabled = MutableStateFlow(true)
     val journalEiobDisplayEnabled = _journalEiobDisplayEnabled.asStateFlow()
@@ -518,6 +534,12 @@ class DashboardViewModel(
     private val _predictionTrendMomentumEnabled = MutableStateFlow(true)
     val predictionTrendMomentumEnabled = _predictionTrendMomentumEnabled.asStateFlow()
 
+    private val _predictionAnalysisEnabled = MutableStateFlow(false)
+    val predictionAnalysisEnabled = _predictionAnalysisEnabled.asStateFlow()
+
+    private val _predictionAdaptiveEnabled = MutableStateFlow(false)
+    val predictionAdaptiveEnabled = _predictionAdaptiveEnabled.asStateFlow()
+
     private val _predictionCarbRatioGramsPerUnit = MutableStateFlow(PREDICTION_CARB_RATIO_DEFAULT)
     val predictionCarbRatioGramsPerUnit = _predictionCarbRatioGramsPerUnit.asStateFlow()
 
@@ -544,6 +566,11 @@ class DashboardViewModel(
 
     private val _journalEntries = MutableStateFlow<List<JournalEntry>>(emptyList())
     val journalEntries = _journalEntries.asStateFlow()
+
+    // AAPS temp basal segments, kept apart from the journal rows: the chart hangs them as
+    // icicles, and nothing that lists, counts or doses journal rows should see them.
+    private val _journalTempBasals = MutableStateFlow<List<JournalEntry>>(emptyList())
+    val journalTempBasals = _journalTempBasals.asStateFlow()
 
     private val _journalInsulinPresets = MutableStateFlow<List<JournalInsulinPreset>>(emptyList())
     val journalInsulinPresets = _journalInsulinPresets.asStateFlow()
@@ -618,7 +645,13 @@ class DashboardViewModel(
     private fun ensureJournalEntriesObserved() {
         if (journalEntriesJob?.isActive == true) return
         journalEntriesJob = viewModelScope.launch {
-            journalRepository.observeEntries().collect { _journalEntries.value = it }
+            journalRepository.observeEntriesWithTempBasal()
+                .map { entries -> entries.partition { it.type == JournalEntryType.TEMP_BASAL } }
+                .flowOn(Dispatchers.Default)
+                .collect { (tempBasals, rows) ->
+                    _journalEntries.value = rows
+                    _journalTempBasals.value = tempBasals
+                }
         }
     }
 
@@ -797,12 +830,9 @@ class DashboardViewModel(
 
     /**
      * Call after a glucose history import so the dashboard chart shows the
-     * imported readings. Only pins the imported serial as the display sensor
-     * when there is no current/live sensor to show — never hijacks a live
-     * sensor. [displaySerial] may be a synthetic "imported" id for files
-     * without a sensor serial.
+     * imported readings without transferring ownership to the active sensor.
      */
-    fun onHistoryImported(displaySerial: String?) {
+    fun onHistoryImported(displaySerial: String? = null) {
         val currentSerial = SensorIdentity.resolveMainSensor()?.takeIf { it.isNotBlank() }
         if (currentSerial == null) {
             // No live sensor: pin the imported serial so the dashboard shows it.
@@ -832,13 +862,15 @@ class DashboardViewModel(
         migrateTargetRangeDefaultsIfNeeded(prefs, isMmol)
         _notificationChartEnabled.value = prefs.getBoolean("notification_chart_enabled", true)
         _chartSmoothingMinutes.value = DataSmoothing.getMinutes(context)
-        _dataSmoothingGraphOnly.value = DataSmoothing.isGraphOnly(context)
-        _dataSmoothingCollapseChunks.value = DataSmoothing.collapseChunks(context)
-        _dataSmoothingExchangeOnly.value = DataSmoothing.smoothOnlyExchangeOutputs(context)
+        _dataSmoothingTargets.value = DataSmoothing.targets(context)
+        _dataSmoothingCausal.value = DataSmoothing.useCausalFilter(context)
         _previewWindowMode.value = prefs.getInt("dashboard_chart_preview_window_mode", 0)
         val journalEnabled = prefs.getBoolean("dashboard_journal_enabled", true)
         _journalEnabled.value = journalEnabled
         _journalNavigationTabEnabled.value = prefs.getBoolean(JOURNAL_NAVIGATION_TAB_KEY, false)
+        _journalDashboardHiddenTypes.value = JournalDashboardVisibility.decode(
+            prefs.getStringSet(JournalDashboardVisibility.HIDDEN_TYPES_KEY, null)
+        )
         _journalDoseCalculatorEnabled.value = prefs.getBoolean(JOURNAL_DOSE_CALCULATOR_KEY, false)
         _stateDoseHintEnabled.value = prefs.getBoolean(STATE_DOSE_HINT_KEY, true)
         _stateDoseHintCorrectInRange.value = prefs.getBoolean(STATE_DOSE_HINT_IN_RANGE_KEY, true)
@@ -851,6 +883,7 @@ class DashboardViewModel(
             )
         _journalFoodMacrosEnabled.value = prefs.getBoolean(JOURNAL_FOOD_MACROS_KEY, false)
         _journalFoodLibraryEnabled.value = prefs.getBoolean(JOURNAL_FOOD_LIBRARY_KEY, true)
+        _journalFoodOnlineEnabled.value = prefs.getBoolean(JOURNAL_FOOD_ONLINE_KEY, true)
         _journalEiobDisplayEnabled.value = prefs.getBoolean(JOURNAL_EIOB_DISPLAY_KEY, true)
         _journalQuickAddAlwaysNow.value = prefs.getBoolean(JOURNAL_QUICKADD_ALWAYS_NOW_KEY, false)
         _journalDashboardQuickAddButton.value = prefs.getBoolean(JOURNAL_DASHBOARD_QUICKADD_KEY, false)
@@ -872,6 +905,10 @@ class DashboardViewModel(
         _predictiveSimulationNotificationChartEnabled.value = prefs.getBoolean(PREDICTION_NOTIFICATION_CHART_KEY, true)
         _predictionTrendMomentumEnabled.value =
             tk.glucodata.settings.SettingsRegistry.PREDICTION_TREND_MOMENTUM.readBool(prefs)
+        _predictionAnalysisEnabled.value =
+            tk.glucodata.settings.SettingsRegistry.PREDICTION_ANALYSIS.readBool(prefs)
+        _predictionAdaptiveEnabled.value =
+            tk.glucodata.settings.SettingsRegistry.PREDICTION_ADAPTIVE.readBool(prefs)
         _predictionCarbRatioGramsPerUnit.value =
             tk.glucodata.settings.SettingsRegistry.PREDICTION_CARB_RATIO.readFloatClamped(prefs)
         _predictionInsulinSensitivityMgDlPerUnit.value =
@@ -903,7 +940,9 @@ class DashboardViewModel(
         _xDripBroadcastEnabled.value = Natives.getxbroadcast()
         _patchedLibreBroadcastEnabled.value = Natives.getlibrelinkused()
         _glucodataBroadcastEnabled.value = Natives.getJugglucobroadcast()
+        _xdripFollowerEnabled.value = tk.glucodata.XdripFollowerSend.isEnabled(context)
         _broadcastComputedTrend.value = prefs.getBoolean(tk.glucodata.BroadcastTrendRate.PREF_KEY, false)
+        _xdripReportAsLibre2.value = prefs.getBoolean(tk.glucodata.XdripReportAsLibre2.PREF_KEY, false)
 
         _hasLowAlarm.value = Natives.hasalarmlow()
         _lowAlarmThreshold.value = Natives.alarmlow()
@@ -924,20 +963,10 @@ class DashboardViewModel(
     }
 
     private fun refreshSensorSnapshot() {
+        // Never fall back to the name cached here: that is how a removed sensor stayed on the
+        // dashboard. The resolver already keeps every sensor that is still in use.
         var sName = SensorIdentity.resolveMainSensor()
         val activeSensors = Natives.activeSensors()
-
-        val cachedSerial = _sensorName.value.takeIf { it.isNotBlank() }
-            ?: glucoseRepository.currentSerial.value.takeIf { it.isNotBlank() }
-        val fallbackSerial = SensorIdentity.resolveAvailableMainSensor(
-            selectedMain = sName,
-            preferredSensorId = cachedSerial,
-            activeSensors = activeSensors
-        ) ?: cachedSerial
-
-        if (sName.isNullOrBlank()) {
-            sName = fallbackSerial
-        }
 
         val availableDisplaySensors = availableDisplaySensorIds(activeSensors, sName)
         val selectedDisplaySensors = MultiSensorSelection.selectedAvailable(
@@ -1039,6 +1068,7 @@ class DashboardViewModel(
                 _currentDay.value = lifecycle.currentDay
             }
         } else {
+            glucoseRepository.refreshSensorSerial()
             _sensorName.value = ""
             _sensorStatus.value = ""
             _viewMode.value = 0
@@ -1452,23 +1482,7 @@ class DashboardViewModel(
             return
         }
         _peerCurrentReadings.value = withContext(Dispatchers.IO) {
-            peerSensors.mapNotNull { sensorId ->
-                runCatching {
-                    CurrentDisplaySource.resolveCurrent(
-                        Notify.glucosetimeout,
-                        sensorId,
-                        tk.glucodata.DisplayTrendSource.TREND_WINDOW_MS
-                    )
-                }.getOrNull()?.let { snapshot ->
-                    PeerCurrentReading(
-                        sensorId = sensorId,
-                        primaryStr = snapshot.primaryStr,
-                        secondaryStr = snapshot.secondaryStr,
-                        rate = snapshot.rate,
-                        timeMillis = snapshot.timeMillis
-                    )
-                }
-            }
+            SecondarySensorDisplay.resolvePeers(peerSensors)
         }
     }
 
@@ -1689,6 +1703,13 @@ class DashboardViewModel(
         _broadcastComputedTrend.value = enabled
     }
 
+    fun setXdripReportAsLibre2(enabled: Boolean) {
+        val context = tk.glucodata.Applic.app
+        val prefs = context.getSharedPreferences("tk.glucodata_preferences", android.content.Context.MODE_PRIVATE)
+        prefs.edit().putBoolean(tk.glucodata.XdripReportAsLibre2.PREF_KEY, enabled).apply()
+        _xdripReportAsLibre2.value = enabled
+    }
+
     fun toggleGlucodataBroadcast(enabled: Boolean) {
         val context = tk.glucodata.Applic.app
         if (enabled) {
@@ -1702,6 +1723,11 @@ class DashboardViewModel(
              tk.glucodata.JugglucoSend.setreceivers()
         }
         _glucodataBroadcastEnabled.value = Natives.getJugglucobroadcast()
+    }
+
+    fun setXdripFollowerEnabled(enabled: Boolean) {
+        tk.glucodata.XdripFollowerSend.setEnabled(tk.glucodata.Applic.app, enabled)
+        _xdripFollowerEnabled.value = enabled
     }
 
     fun toggleNotificationChart(enabled: Boolean) {
@@ -1729,32 +1755,17 @@ class DashboardViewModel(
         refreshCurrentDisplayAfterSmoothingChange()
     }
 
-    fun setDataSmoothingGraphOnly(enabled: Boolean) {
+    fun setDataSmoothingTargets(targets: DataSmoothing.Targets) {
         val context = tk.glucodata.Applic.app
-        if (enabled) {
-            DataSmoothing.setSmoothOnlyExchangeOutputs(context, false)
-            _dataSmoothingExchangeOnly.value = false
-        }
-        DataSmoothing.setGraphOnly(context, enabled)
-        _dataSmoothingGraphOnly.value = enabled
+        DataSmoothing.setTargets(context, targets)
+        _dataSmoothingTargets.value = targets
         refreshCurrentDisplayAfterSmoothingChange()
     }
 
-    fun setDataSmoothingCollapseChunks(enabled: Boolean) {
+    fun setDataSmoothingCausal(enabled: Boolean) {
         val context = tk.glucodata.Applic.app
-        DataSmoothing.setCollapseChunks(context, enabled)
-        _dataSmoothingCollapseChunks.value = enabled
-        refreshCurrentDisplayAfterSmoothingChange()
-    }
-
-    fun setDataSmoothingExchangeOnly(enabled: Boolean) {
-        val context = tk.glucodata.Applic.app
-        if (enabled) {
-            DataSmoothing.setGraphOnly(context, false)
-            _dataSmoothingGraphOnly.value = false
-        }
-        DataSmoothing.setSmoothOnlyExchangeOutputs(context, enabled)
-        _dataSmoothingExchangeOnly.value = enabled
+        DataSmoothing.setUseCausalFilter(context, enabled)
+        _dataSmoothingCausal.value = enabled
         refreshCurrentDisplayAfterSmoothingChange()
     }
 
@@ -1784,6 +1795,25 @@ class DashboardViewModel(
         val prefs = context.getSharedPreferences("tk.glucodata_preferences", android.content.Context.MODE_PRIVATE)
         prefs.edit().putBoolean(JOURNAL_NAVIGATION_TAB_KEY, enabled).apply()
         _journalNavigationTabEnabled.value = enabled
+    }
+
+    /** Leave the first-run screen for the regular app. Without a sensor, the journal is the app. */
+    fun skipSensorSetup() {
+        val context = tk.glucodata.Applic.app
+        val prefs = context.getSharedPreferences("tk.glucodata_preferences", android.content.Context.MODE_PRIVATE)
+        prefs.edit().putBoolean(SENSOR_SETUP_SKIPPED_KEY, true).apply()
+        _sensorSetupSkipped.value = true
+        setJournalEnabled(true)
+        setJournalNavigationTabEnabled(true)
+        setJournalDashboardQuickAddButton(true)
+    }
+
+    fun setJournalTypeShownOnDashboard(type: JournalEntryType, visible: Boolean) {
+        val hidden = JournalDashboardVisibility.toggled(_journalDashboardHiddenTypes.value, type, visible)
+        val context = tk.glucodata.Applic.app
+        val prefs = context.getSharedPreferences("tk.glucodata_preferences", android.content.Context.MODE_PRIVATE)
+        prefs.edit().putStringSet(JournalDashboardVisibility.HIDDEN_TYPES_KEY, JournalDashboardVisibility.encode(hidden)).apply()
+        _journalDashboardHiddenTypes.value = hidden
     }
 
     fun setJournalDoseCalculatorEnabled(enabled: Boolean) {
@@ -1838,6 +1868,13 @@ class DashboardViewModel(
         val prefs = context.getSharedPreferences("tk.glucodata_preferences", android.content.Context.MODE_PRIVATE)
         prefs.edit().putBoolean(JOURNAL_FOOD_LIBRARY_KEY, enabled).apply()
         _journalFoodLibraryEnabled.value = enabled
+    }
+
+    fun setJournalFoodOnlineEnabled(enabled: Boolean) {
+        val context = tk.glucodata.Applic.app
+        val prefs = context.getSharedPreferences("tk.glucodata_preferences", android.content.Context.MODE_PRIVATE)
+        prefs.edit().putBoolean(JOURNAL_FOOD_ONLINE_KEY, enabled).apply()
+        _journalFoodOnlineEnabled.value = enabled
     }
 
     fun setJournalEiobDisplayEnabled(enabled: Boolean) {
@@ -1904,9 +1941,8 @@ class DashboardViewModel(
      */
     fun setDeltaIntervalMinutes(minutes: Int) {
         val context = tk.glucodata.Applic.app
-        val prefs = context.getSharedPreferences("tk.glucodata_preferences", android.content.Context.MODE_PRIVATE)
         val sanitized = tk.glucodata.GlucoseDelta.sanitizeIntervalMinutes(minutes)
-        prefs.edit().putInt(DELTA_INTERVAL_KEY, sanitized).apply()
+        tk.glucodata.settings.DisplayDeltaSettings(context).setIntervalMinutes(sanitized)
         _deltaIntervalMinutes.value = sanitized
         refreshNotificationPredictionSurfaces(context)
     }
@@ -2002,6 +2038,22 @@ class DashboardViewModel(
         refreshNotificationPredictionSurfaces(context)
     }
 
+    fun setPredictionAnalysisEnabled(enabled: Boolean) {
+        val context = tk.glucodata.Applic.app
+        val prefs = context.getSharedPreferences(tk.glucodata.settings.SettingsRegistry.FILE, android.content.Context.MODE_PRIVATE)
+        prefs.edit().putBoolean(tk.glucodata.settings.KEY_PREDICTION_ANALYSIS, enabled).apply()
+        _predictionAnalysisEnabled.value = enabled
+    }
+
+    fun setPredictionAdaptiveEnabled(enabled: Boolean) {
+        val context = tk.glucodata.Applic.app
+        val prefs = context.getSharedPreferences(tk.glucodata.settings.SettingsRegistry.FILE, android.content.Context.MODE_PRIVATE)
+        prefs.edit().putBoolean(tk.glucodata.settings.KEY_PREDICTION_ADAPTIVE, enabled).apply()
+        _predictionAdaptiveEnabled.value = enabled
+        if (enabled) tk.glucodata.data.prediction.analysis.AdaptivePredictionStore.requestRefresh(context)
+        refreshNotificationPredictionSurfaces(context)
+    }
+
     fun setPredictionCarbRatioGramsPerUnit(value: Float) {
         updatePredictionModelBlock(
             startMinuteOfDay = 0,
@@ -2036,7 +2088,7 @@ class DashboardViewModel(
         insulinSensitivityMgDlPerUnit: Float? = null,
         carbAbsorptionGramsPerHour: Float? = null
     ) {
-        val normalizedCarbRatio = carbRatioGramsPerUnit?.roundToStep(1f)
+        val normalizedCarbRatio = carbRatioGramsPerUnit?.roundToStep(PredictionModelProfile.CARB_RATIO_STEP)
         val normalizedSensitivity = insulinSensitivityMgDlPerUnit?.roundToStep(1f)
         val normalizedAbsorption = carbAbsorptionGramsPerHour?.roundToStep(1f)
         persistPredictionModelProfile(
@@ -2117,10 +2169,14 @@ class DashboardViewModel(
         } ?: return
 
         viewModelScope.launch {
-            historyRepository.deleteReading(
+            val deleted = historyRepository.deleteReading(
                 timestamp = point.timestamp,
                 sensorSerial = targetSerial
-            )
+            ) ?: return@launch
+            if (deleted.removedCount <= 0) return@launch
+            tk.glucodata.ui.UndoSnackbar.show(
+                tk.glucodata.Applic.app.getString(tk.glucodata.R.string.reading_deleted)
+            ) { historyRepository.restoreDeletedReading(deleted) }
         }
     }
 
@@ -2136,9 +2192,31 @@ class DashboardViewModel(
         }
     }
 
+    fun keepJournalFood(food: tk.glucodata.data.food.FoodItem, onSaved: (Boolean) -> Unit) {
+        viewModelScope.launch {
+            try {
+                journalRepository.keepFood(food)
+                onSaved(true)
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                tk.glucodata.Log.stack("FoodLibrary", "save", failure)
+                onSaved(false)
+            }
+        }
+    }
+
     fun saveJournalFood(input: JournalFoodInput) {
         viewModelScope.launch {
             journalRepository.upsertFood(input)
+        }
+    }
+
+    /** Adds [foods] to the library; [onDone] gets how many were new and how many replaced a food. */
+    fun importJournalFoods(foods: List<JournalFoodInput>, onDone: (added: Int, replaced: Int) -> Unit) {
+        viewModelScope.launch {
+            val (added, replaced) = journalRepository.importFoods(foods)
+            onDone(added, replaced)
         }
     }
 
@@ -2146,6 +2224,31 @@ class DashboardViewModel(
         viewModelScope.launch {
             journalRepository.deleteFood(foodId)
         }
+    }
+
+    fun deleteJournalFoods(ids: Set<Long>, onDone: (Result<tk.glucodata.data.food.DeletedFoods>) -> Unit) {
+        viewModelScope.launch { onDone(foodLibraryAction { journalRepository.deleteFoods(ids) }) }
+    }
+
+    fun undoDeleteJournalFoods(deleted: tk.glucodata.data.food.DeletedFoods, onDone: (Boolean) -> Unit) {
+        viewModelScope.launch { onDone(foodLibraryAction { journalRepository.undoDeleteFoods(deleted) }.isSuccess) }
+    }
+
+    fun setJournalFoodsArchived(ids: Set<Long>, archived: Boolean, onDone: (Boolean) -> Unit) {
+        viewModelScope.launch { onDone(foodLibraryAction { journalRepository.setFoodsArchived(ids, archived) }.isSuccess) }
+    }
+
+    fun moveJournalFoodsBefore(ids: Set<Long>, beforeId: Long?, onDone: (Boolean) -> Unit) {
+        viewModelScope.launch { onDone(foodLibraryAction { journalRepository.moveFoodsBefore(ids, beforeId) }.isSuccess) }
+    }
+
+    private suspend fun <T> foodLibraryAction(block: suspend () -> T): Result<T> = try {
+        Result.success(block())
+    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+        throw cancelled
+    } catch (failure: Exception) {
+        tk.glucodata.Log.stack("FoodLibrary", "manage", failure)
+        Result.failure(failure)
     }
 
     // Floating Glucose Logic
@@ -2262,23 +2365,8 @@ class DashboardViewModel(
         )
     }
 
-    private fun preferredDashboardSensorId(): String? {
-        val nativeCurrent = SensorIdentity.resolveMainSensor()
-            ?.takeIf { it.isNotBlank() }
-        if (nativeCurrent != null) {
-            return nativeCurrent
-        }
-        val cachedSerial = _sensorName.value.takeIf { it.isNotBlank() }
-            ?: glucoseRepository.currentSerial.value.takeIf { it.isNotBlank() }
-        if (!cachedSerial.isNullOrBlank()) {
-            return cachedSerial
-        }
-        return SensorIdentity.resolveAvailableMainSensor(
-            selectedMain = nativeCurrent,
-            preferredSensorId = null,
-            activeSensors = Natives.activeSensors()
-        )
-    }
+    private fun preferredDashboardSensorId(): String? =
+        SensorIdentity.resolveMainSensor()?.takeIf { it.isNotBlank() }
 
     private fun Float.roundToStep(step: Float): Float {
         if (!isFinite() || step <= 0f) return this

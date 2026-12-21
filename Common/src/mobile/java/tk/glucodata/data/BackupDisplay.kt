@@ -7,6 +7,6 @@ internal class BackupDisplay(readings: List<HistoryReading>, displays: List<Read
     private val owners = displays.filter { it.isUsable }.associateBy { it.sensorSerial to it.timestamp }
     fun owner(row: HistoryReading): ReadingDisplay? = owners[row.key()]?.takeIf { unique[row.key()] == 1 }
     fun sealed(row: HistoryReading, mode: Int, now: Long): Float? = owner(row)?.takeIf {
-        it.isSealedAt(now) && (it.viewMode in listOf(1,3)) == (mode in listOf(1,3))
+        it.isSealedAt(now, ReadingDisplay.sealGraceMs()) && (it.viewMode in listOf(1,3)) == (mode in listOf(1,3))
     }?.displayMgdl
 }

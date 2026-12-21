@@ -172,6 +172,10 @@ internal class CloneGlucoseRecoveryStore(
 
         suspend fun beforeImport() {
             if (mode != CloneRecoveryMode.FULL_HISTORY) return
+            // Clone does not carry the v3 catalog, revision log or removal queue.
+            check(!database.wearHistoryDao().hasProtectedHistory()) {
+                "Wear history is protected. Use merge or a JugglucoNG v3 backup."
+            }
             displayDao.deleteAll()
             uncertaintyDao.deleteAll()
             historyDao.deleteAllReadings()

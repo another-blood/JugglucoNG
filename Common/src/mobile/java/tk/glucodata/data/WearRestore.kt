@@ -37,7 +37,8 @@ internal object WearRestore {
     /** No local Room row is replaced, even when an old export lacks the immutable references. */
     suspend fun merge(room: HistoryDatabase, store: CgmProvenanceStore, source: WearBackup.Catalog?,
                       rows: List<HistoryReading>, markers: List<DeletedHistoryReading>,
-                      displays: List<ReadingDisplay>): WearRestoreReport = room.withTransaction {
+                      displays: List<ReadingDisplay>,
+                      onInserted: suspend (List<HistoryReading>) -> Unit = {}): WearRestoreReport = room.withTransaction {
         val dao=room.historyDao()
         val wear=room.wearHistoryDao()
         check(wear.pending().isEmpty()) { "上次清理尚未完成，请重试" }
@@ -90,6 +91,7 @@ internal object WearRestore {
         conflicts += eligible.size-accepted.size
         if (accepted.isNotEmpty()) {
             check(dao.insertAllIgnoring(accepted).all { it!=-1L })
+            onInserted(accepted)
             val addedIds=accepted.mapNotNullTo(hashSetOf()) { it.cgmSampleId }
             val revisions=source?.revisions.orEmpty().filter { it.sampleId in addedIds }
             if (revisions.isNotEmpty()) wear.log(revisions)

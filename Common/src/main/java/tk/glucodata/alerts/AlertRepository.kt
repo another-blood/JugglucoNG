@@ -39,6 +39,7 @@ object AlertRepository {
     private fun keyDuration(type: AlertType) = "alert_${type.id}_duration"
     private fun keyForecast(type: AlertType) = "alert_${type.id}_forecast"
     private fun keyDeliveryMode(type: AlertType) = "alert_${type.id}_delivery"
+    private fun keySoundVolume(type: AlertType) = AlertSoundVolume.preferenceKey(type.id)
     private fun keyHapticProfile(type: AlertType) = "alert_${type.id}_haptic"
     private fun keyOverrideDND(type: AlertType) = "alert_${type.id}_dnd"
     private fun keySoundEnabled(type: AlertType) = "alert_${type.id}_sound"
@@ -83,6 +84,8 @@ object AlertRepository {
         if (!prefs.contains(key)) return default
         return prefs.getInt(key, 0).coerceAtLeast(0)
     }
+
+    private fun keyPreLowEvidence(type: AlertType) = "alert_${type.id}_preLowEvidence"
 
     // PRE_HIGH only: IOB coverage factor. 0 = feature off, so contains()-guarded.
     private fun keyIobCoverage(type: AlertType) = "alert_${type.id}_iobCoverage"
@@ -348,6 +351,7 @@ object AlertRepository {
             forecastMinutes = prefs.getInt(keyForecast(type), base.forecastMinutes ?: 0)
                 .takeIf { it > 0 },
             deliveryMode = parseEnumPref(prefs.getString(keyDeliveryMode(type), null), base.deliveryMode),
+            soundVolumePercent = AlertSoundVolume.sanitize(prefs.getInt(keySoundVolume(type), AlertSoundVolume.DEFAULT_PERCENT)),
             hapticProfile = parseEnumPref(prefs.getString(keyHapticProfile(type), null), base.hapticProfile),
             overrideDND = prefs.getBoolean(keyOverrideDND(type), Natives.getalarmdisturb(type.id)),
             soundEnabled = prefs.getBoolean(keySoundEnabled(type), Natives.alarmhassound(type.id)),
@@ -370,6 +374,7 @@ object AlertRepository {
             rearmMargin = readRearmMargin(type, base.rearmMargin),
             rearmMinIntervalMinutes = readRearmMinInterval(type, base.rearmMinIntervalMinutes),
             iobCoverageFactor = readIobCoverage(type, base.iobCoverageFactor),
+            preLowEvidenceEnabled = prefs.getBoolean(keyPreLowEvidence(type), base.preLowEvidenceEnabled),
             // HIGH is a native-backed type and so loads through here, not through
             // loadFromPrefs. The setting has no native counterpart, so without this
             // read it is written on save and dropped on every restart.
@@ -407,6 +412,7 @@ object AlertRepository {
             durationMinutes = prefs.getInt(keyDuration(type), default.durationMinutes ?: 0).takeIf { it > 0 },
             forecastMinutes = prefs.getInt(keyForecast(type), default.forecastMinutes ?: 0).takeIf { it > 0 },
             deliveryMode = parseEnumPref(prefs.getString(keyDeliveryMode(type), default.deliveryMode.name), default.deliveryMode),
+            soundVolumePercent = AlertSoundVolume.sanitize(prefs.getInt(keySoundVolume(type), AlertSoundVolume.DEFAULT_PERCENT)),
             hapticProfile = parseEnumPref(prefs.getString(keyHapticProfile(type), default.hapticProfile.name), default.hapticProfile),
             overrideDND = prefs.getBoolean(keyOverrideDND(type), default.overrideDND),
             soundEnabled = prefs.getBoolean(keySoundEnabled(type), default.soundEnabled),
@@ -437,8 +443,29 @@ object AlertRepository {
             rearmMargin = readRearmMargin(type, default.rearmMargin),
             rearmMinIntervalMinutes = readRearmMinInterval(type, default.rearmMinIntervalMinutes),
             iobCoverageFactor = readIobCoverage(type, default.iobCoverageFactor),
+            preLowEvidenceEnabled = prefs.getBoolean(keyPreLowEvidence(type), default.preLowEvidenceEnabled),
             fallRateSuppress = readFallRateSuppress(type, default.fallRateSuppress)
         )
+    }
+
+    // The watch has no override switch; the phone's setting travels to it
+    // (WearToggleSync.SCOPE_ALERT_DND). The flag says the value in keyOverrideDND
+    // came from the phone and not from this device's own default.
+    private fun keyOverrideDndFromPhone(typeId: Int) = "alert_${typeId}_dnd_from_phone"
+
+    /** Watch: the phone has reported this alert's "Override silent mode" setting. */
+    fun isOverrideDndFromPhone(typeId: Int): Boolean =
+        runCatching { prefs.getBoolean(keyOverrideDndFromPhone(typeId), false) }.getOrDefault(false)
+
+    /**
+     * Watch: stores the phone's setting. Written to the same key the alert reads, so
+     * the watch's own copy of the config agrees with it, and marked as the phone's.
+     */
+    fun applyOverrideDndFromPhone(type: AlertType, overrideDnd: Boolean) {
+        prefs.edit {
+            putBoolean(keyOverrideDND(type), overrideDnd)
+            putBoolean(keyOverrideDndFromPhone(type.id), true)
+        }
     }
 
     /**
@@ -473,6 +500,7 @@ object AlertRepository {
             if (config.durationMinutes != null) putInt(keyDuration(config.type), config.durationMinutes) else remove(keyDuration(config.type))
             if (config.forecastMinutes != null) putInt(keyForecast(config.type), config.forecastMinutes) else remove(keyForecast(config.type))
             putString(keyDeliveryMode(config.type), config.deliveryMode.name)
+            putInt(keySoundVolume(config.type), AlertSoundVolume.sanitize(config.soundVolumePercent))
             putString(keyHapticProfile(config.type), config.hapticProfile.name)
             putBoolean(keyOverrideDND(config.type), config.overrideDND)
             putBoolean(keySoundEnabled(config.type), config.soundEnabled)
@@ -503,6 +531,7 @@ object AlertRepository {
             putInt(keySoundDelaySeconds(config.type), sanitizeSoundDelaySeconds(config.type, config.soundDelaySeconds))
             if (config.rearmMargin != null) putFloat(keyRearmMargin(config.type), config.rearmMargin.coerceAtLeast(0f)) else remove(keyRearmMargin(config.type))
             if (config.rearmMinIntervalMinutes != null) putInt(keyRearmMinInterval(config.type), config.rearmMinIntervalMinutes.coerceAtLeast(0)) else remove(keyRearmMinInterval(config.type))
+            putBoolean(keyPreLowEvidence(config.type), config.preLowEvidenceEnabled)
             if (config.iobCoverageFactor != null) putFloat(keyIobCoverage(config.type), config.iobCoverageFactor.coerceAtLeast(0f)) else remove(keyIobCoverage(config.type))
             if (config.fallRateSuppress != null) putFloat(keyFallRateSuppress(config.type), config.fallRateSuppress.coerceAtLeast(0f)) else remove(keyFallRateSuppress(config.type))
             // Type-specific: only the sensor-expiry alert carries pre-warnings.
