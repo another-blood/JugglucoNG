@@ -57,7 +57,8 @@ class HealthConnectNativeRecordTests {
         val invalidate = store.indexOf("healthconnect::glucoseWritten(&info->healthconnectiter")
         assertTrue("both gap fills and changed values must invalidate an in-flight snapshot",
             previous >= 0 && invalidate > previous)
-        assertTrue(store.contains("previousGlucose, mgVal"))
+        assertTrue(store.contains("storedGlucose = mgVal | (primaryIsResolved ? ScanData::resolvedGlucoseFlag : 0)"))
+        assertTrue(store.substring(invalidate).contains("previousGlucose, storedGlucose"))
     }
 
     @Test
